@@ -26,7 +26,14 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ## [Unreleased]
 
+### Removed
+*   **`ruvector-sona` Workspace Crate**: Removed the unused Micro-LoRA query-projection loop, `/optimize` command, and `sona_state.json`/`sona_weights.json` persistence. Retained the plain heuristic `turn_quality` / `dataset.quality_tier` calculation for Logfire telemetry and kept all hybrid memory (`fastembed` + `turbovec` + SQLite FTS5 RRF) and session reflection intact.
+
 ### Added
+*   **TUI Autonomous Execution Toggle (`/auto`)**: Added `/auto [on|off|toggle|status]` in the REPL with a live `[auto]` prompt badge and an **Execution Mode** row in `/status`.
+*   **`/mcp` Status Command**: Displays connected/disconnected MCP servers, registered tool names, active `mcp_config.json` path, and initialization errors.
+*   **Mixed-Batch Parallel Tool Dispatch**: Read-only tools in a turn now execute concurrently via `tokio::spawn` even when other calls in the same turn require confirmation; confirmation tools run sequentially in order, and results are returned in exact original call order with a `300s` per-tool timeout guard.
+*   **MCP Client Hardening**: Added optional `args` (`#[serde(default)]`), `timeoutSecs` (defaults: `30s` init/list, `60s` call), collision namespacing (`<server>__<tool>` calling original `remote_name`), core-tool shadowing prevention, enforced `confirm_agent_action` on `requiresConfirmation: true` servers, multi-block newline joining, binary/image placeholders, non-object argument rejection, `8_000`-byte output truncation, and per-turn `./mcp_config.json` hot-reload path resolution.
 *   **OpenTelemetry & Logfire Subsystem**: Native tracing pipeline backed by Pydantic Logfire with non-blocking Tokio unbounded channels and synchronized shutdown/flush hooks.
 *   **Agent Trajectory Fine-Tuning Schema**: Telemetry spans now capture comprehensive training metadata (`dataset.is_training_signal`, `dataset.quality_tier`, `dataset.tools_used`, `dataset.has_healer_retries`, and observation outputs) to extract clean SFT and DPO datasets for small language models (1B–8B).
 *   **In-Memory Embedding Cache**: Integrated an in-memory vector cache in `HelixMemoryEngine` for `fastembed-rs` ONNX embeddings, cutting turn startup latency by ~1.5 seconds.
@@ -34,9 +41,24 @@ All notable changes to the Helix project will be documented in this file. The fo
 *   **Interactive `/telemetry` Commands**: Added REPL commands `/telemetry on`, `/telemetry off`, `/telemetry token <token>`, and `/telemetry status` with persistent storage in `config.toml`.
 
 ### Changed
-*   **OTel Call-Site Noise Filtering**: Applied targeted `EnvFilter` directly to `otel_layer` (`helix=info,ruvector_sona=info,tokenizers=off,hyper=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn`), slashing trace volume by >95% and raising signal purity to >85%.
+*   **OTel Call-Site Noise Filtering**: Applied targeted `EnvFilter` directly to `otel_layer` (`helix=info,tokenizers=off,hyper=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn`), slashing trace volume by >95% and raising signal purity to >85%.
+*   **UTF-8 Safe Telemetry Previews**: Switched tool output preview slicing in `src/core/engine.rs` to `floor_char_boundary(2048)` to prevent panics on multi-byte characters.
+
+### Verification & Test Cases
+*   `cargo test --lib`: **59 passed, 0 failed** (5.19s), including:
+    *   `tools::mcp::tests::test_mcp_config_defaults_optional_args`
+    *   `tools::mcp::tests::test_mcp_integration`
+    *   `tools::mcp::tests::test_mcp_multiblock_error_truncation_and_invalid_args`
+    *   `tools::mcp::tests::test_mcp_collision_namespacing`
+    *   `tools::mcp::tests::test_mcp_init_timeout`
+    *   `core::engine::tests::test_mixed_batch_parallel_dispatch_preserves_order`
+    *   `memory::tests::test_helix_memory_engine`, `test_embedding_cache_hit_and_eviction`, `test_delete_last_memory`
+*   `cargo clippy --all-targets -- -D warnings`: **0 warnings, 0 errors**.
 
 ### Security & Dependencies
+*   **`serde_json` Security Patch (`1.0.150` → `1.0.157`)**: Resolves `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
+*   **`cargo audit --no-fetch`**: **0 vulnerabilities** (11 allowed warnings unchanged).
+*   **MCP Security Fixes**: Enforced `confirm_agent_action` inside `McpWrappedTool::call()` and blocked MCP tools from shadowing built-in core tools (`bash`, `read_file`, etc.).
 *   **Vulnerability Remediation (32 Advisories Cleared)**:
     *   Upgraded `aws-lc-sys` to `0.47.0` (resolves RUSTSEC-2026-0045, RUSTSEC-2026-0046, RUSTSEC-2026-0047, RUSTSEC-2026-0048, RUSTSEC-2026-0044).
     *   Upgraded `quinn-proto` to `0.11.19` & `quinn-udp` to `0.5.16` (resolves RUSTSEC-2026-0341, RUSTSEC-2026-0342, RUSTSEC-2026-0338, RUSTSEC-2026-0340, RUSTSEC-2026-0339, RUSTSEC-2026-0524, RUSTSEC-2026-0523, RUSTSEC-2026-0538).

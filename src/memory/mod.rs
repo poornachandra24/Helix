@@ -2,7 +2,7 @@
 //!
 //! This module provides dual-store search capabilities, combining local vector searches
 //! (using 4-bit Lloyd-Max quantized indexes) with SQLite metadata storage.
-//! It handles repository indexing, file-matching retrieval, and SONA-based query alignment.
+//! It handles repository indexing and hybrid vector/FTS5 retrieval (RRF).
 
 pub mod skills;
 
@@ -210,7 +210,7 @@ impl HelixMemoryEngine {
     /// Retrieves memories matching the query, restricted to the active workspace.
     ///
     /// Executes a hybrid search combining:
-    /// 1. **Dense Semantic Search**: Generates vector embeddings via `fastembed` and queries `turbovec` (optionally adjusted via Sona Micro-LoRA).
+    /// 1. **Dense Semantic Search**: Generates vector embeddings via `fastembed` and queries `turbovec`.
     /// 2. **Sparse Keyword Search**: Queries a SQLite FTS5 virtual table using the native `bm25` scoring algorithm.
     ///
     /// The dense and sparse ranks are fused using the **Reciprocal Rank Fusion (RRF)** formula
@@ -218,7 +218,6 @@ impl HelixMemoryEngine {
     pub fn search(
         &mut self,
         query: &str,
-        sona: Option<&ruvector_sona::SonaEngine>,
         workspace_path: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryMatch>> {
@@ -266,14 +265,7 @@ impl HelixMemoryEngine {
         if !self.index.is_empty() {
             let query_vec_res = self.embed_text(query);
             if let Ok(query_vector) = query_vec_res {
-                let mut adjusted_vector = query_vector;
-                if let Some(sona_engine) = sona {
-                    let mut shift = vec![0.0f32; 384];
-                    sona_engine.apply_micro_lora(&adjusted_vector, &mut shift);
-                    for (q, s) in adjusted_vector.iter_mut().zip(shift) {
-                        *q += s;
-                    }
-                }
+                let adjusted_vector = query_vector;
 
                 // Retrieve candidate row IDs for the active workspace and global memories
                 let prep_res = self.db.prepare("SELECT id FROM memory_metadata WHERE workspace_path = ? OR workspace_path = 'global'");
@@ -459,12 +451,7 @@ mod tests {
 
         // Test search in workspace A
         let matches_a = engine
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(
             !matches_a.is_empty(),
@@ -476,9 +463,7 @@ mod tests {
         );
 
         // Test workspace isolation: search for Cargo in workspace A (should find nothing from workspace B)
-        let matches_cargo_a = engine
-            .search("package manager", None, workspace_a, 5)
-            .unwrap();
+        let matches_cargo_a = engine.search("package manager", workspace_a, 5).unwrap();
         for m in &matches_cargo_a {
             assert!(
                 !m.text.contains("Cargo"),
@@ -487,9 +472,7 @@ mod tests {
         }
 
         // Test search in workspace B
-        let matches_cargo_b = engine
-            .search("package manager", None, workspace_b, 5)
-            .unwrap();
+        let matches_cargo_b = engine.search("package manager", workspace_b, 5).unwrap();
         assert!(
             !matches_cargo_b.is_empty(),
             "Should find matches in workspace B"
@@ -505,12 +488,7 @@ mod tests {
 
         let mut reloaded = HelixMemoryEngine::new(temp_dir.path()).unwrap();
         let matches_reload = reloaded
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(!matches_reload.is_empty());
         assert!(matches_reload[0].text.contains("Rust"));
@@ -518,12 +496,7 @@ mod tests {
         // Test clearing workspace A
         reloaded.clear_workspace(workspace_a).unwrap();
         let matches_cleared = reloaded
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(
             matches_cleared.is_empty(),
@@ -579,9 +552,7 @@ mod tests {
         assert_eq!(engine.size(), 1);
 
         // Search should now only find first memory
-        let matches = engine
-            .search("First memory snippet", None, workspace, 5)
-            .unwrap();
+        let matches = engine.search("First memory snippet", workspace, 5).unwrap();
         assert_eq!(matches.len(), 1);
         assert!(matches[0].text.contains("First"));
 

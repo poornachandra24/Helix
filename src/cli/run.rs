@@ -13,8 +13,7 @@ use crate::memory::skills;
 use crate::tools::sandbox;
 
 use super::helpers::{
-    build_context, build_model, build_tool_registry, init_mcp_tools, load_sona_state,
-    save_sona_state, set_auto_approve,
+    build_context, build_model, build_tool_registry, init_mcp_tools, set_auto_approve,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -195,14 +194,7 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         .with_max_iterations(effective_max_iterations);
 
     if let Some(mem) = memory_engine {
-        let sona_config = ruvector_sona::SonaConfig {
-            hidden_dim: 384,
-            embedding_dim: 384,
-            ..Default::default()
-        };
-        let sona_engine = ruvector_sona::SonaEngine::with_config(sona_config);
-        load_sona_state(&data_dir, &sona_engine);
-        engine = engine.with_memory(mem).with_sona(sona_engine);
+        engine = engine.with_memory(mem);
     }
 
     println!("🚀 Running: {}\n", style(&opts.goal).bold());
@@ -274,10 +266,6 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
             let _ = std::fs::write(traj_path, content);
             println!("Trajectory exported to: {}", traj_path);
         }
-    }
-
-    if let Some(ref sona) = engine.sona {
-        save_sona_state(&data_dir, sona);
     }
 
     if let Some(telemetry) = crate::core::TelemetryManager::global() {

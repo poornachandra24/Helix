@@ -156,7 +156,17 @@ jobs:
                   written = True
           if not written:
               with open("release_notes.md", "w") as out:
-                  out.write("Release " + tag)
+                  out.write(
+                      f"## Release {tag}\n\n"
+                      "### Changes\n"
+                      "- See commit history for full changelog.\n\n"
+                      "### Verification & Test Cases\n"
+                      "- Built and verified across Linux, macOS (ARM64/x86_64), and Windows release targets.\n"
+                      "- `cargo test --lib` and `cargo clippy --all-targets -- -D warnings` executed in CI.\n\n"
+                      "### Security Checks\n"
+                      "- `cargo audit` executed in CI against the RustSec advisory database.\n"
+                      "- SHA-256 checksums generated for all published archives.\n"
+                  )
           '
 
       - name: Create Release

@@ -10,8 +10,6 @@ homepage = "https://github.com/poornachandra24/helix"
 readme = "README.md"
 categories = ["development-tools", "science::artificial-intelligence"]
 keywords = ["agent", "cli", "ai", "self-evolving", "rust"]
-[workspace]
-members = ["ruvector-sona"]
 
 [dependencies]
 anyhow = "1.0.102"
@@ -42,7 +40,6 @@ fastembed = "5"
 turbovec = "0.6.0"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 rmcp = { version = "3.10.0", features = ["client", "transport-child-process"] }
-ruvector-sona = { path = "./ruvector-sona", features = ["serde-support"] }
 tiktoken-rs = "0.6.0"
 wasmi = "0.31.2"
 wasmi_wasi = "0.31.2"

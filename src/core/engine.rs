@@ -8,7 +8,6 @@
 use anyhow::Result;
 use console::style;
 use owo_colors::OwoColorize;
-use ruvector_sona::SonaEngine;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
@@ -140,8 +139,6 @@ pub struct Engine {
     pub metrics: Option<MetricsCollector>,
     /// Local quantized semantic memory store.
     pub memory: Option<crate::memory::HelixMemoryEngine>,
-    /// SONA self-optimizing engine.
-    pub sona: Option<Arc<SonaEngine>>,
     pub core_tools: std::collections::HashMap<String, Arc<dyn crate::tools::Tool>>,
     pub dynamic_registry: crate::tools::SharedRegistryState,
     pub enable_reflection: bool,
@@ -167,7 +164,6 @@ impl Engine {
             max_retries: 3,
             metrics: None,
             memory: None,
-            sona: None,
             core_tools,
             dynamic_registry,
             enable_reflection: true,
@@ -212,12 +208,6 @@ impl Engine {
     /// Bind a metrics collector to log session stats to disk.
     pub fn with_metrics(mut self, collector: MetricsCollector) -> Self {
         self.metrics = Some(collector);
-        self
-    }
-
-    /// Bind a SONA self-optimizing engine to projection-align memory queries.
-    pub fn with_sona(mut self, sona: SonaEngine) -> Self {
-        self.sona = Some(Arc::new(sona));
         self
     }
 
@@ -370,9 +360,11 @@ impl Engine {
         anyhow::bail!("Local Healer exhausted {} retries", self.max_retries)
     }
 
-    /// Dispatch all tool calls.
-    /// - Tools that require confirmation are dispatched sequentially (interactive prompt).
-    /// - Read-only tools are dispatched in parallel via `tokio::spawn`.
+    /// Dispatch all tool calls with mixed-batch parallelism:
+    /// - Read-only tools (`!requires_confirmation`) run concurrently via `tokio::spawn`.
+    /// - Tools that require confirmation run sequentially in their original order so
+    ///   interactive prompts never interleave and mutations remain deterministic.
+    /// - Results are always returned in the exact original `calls` order.
     ///
     /// Returns `(results, total_tool_count)`.
     async fn dispatch_tools(
@@ -380,78 +372,43 @@ impl Engine {
         calls: Vec<ToolCall>,
         stream_tx: Option<UnboundedSender<String>>,
     ) -> (Vec<(ToolCall, String)>, usize) {
+        const TOOL_TIMEOUT_SECS: u64 = 300;
         let total = calls.len();
-        let needs_serial = calls.iter().any(|c| {
-            self.tools
-                .get(&c.name)
+
+        let mut parallel_calls: Vec<(usize, ToolCall)> = Vec::new();
+        let mut serial_calls: Vec<(usize, ToolCall)> = Vec::new();
+
+        for (idx, call) in calls.into_iter().enumerate() {
+            let requires_confirm = self
+                .tools
+                .get(&call.name)
                 .map(|t| t.requires_confirmation())
-                .unwrap_or(false)
-        });
-
-        let results = if needs_serial || calls.len() == 1 {
-            let mut results = Vec::new();
-            for call in calls {
-                let requires_confirm = self
-                    .tools
-                    .get(&call.name)
-                    .map(|t| t.requires_confirmation())
-                    .unwrap_or(false);
-
-                if let Some(ref tx) = stream_tx {
-                    if requires_confirm {
-                        let _ = tx.send("\x03".to_string());
-                    } else {
-                        let _ = tx.send("\x02".to_string());
-                        let _ = tx.send(format!("\x1b[SExecuting {}...", call.name));
-                    }
-                }
-
-                let tool_span = tracing::info_span!(
-                    "tool_call",
-                    tool.name = %call.name,
-                    tool.id = %call.id,
-                    tool.args = %call.args,
-                    tool.success = tracing::field::Empty,
-                    tool.output = tracing::field::Empty,
-                    tool.error = tracing::field::Empty,
-                    dataset.is_training_signal = true,
-                );
-
-                let (result, is_ok) = {
-                    let span_clone = tool_span.clone();
-                    async {
-                        match self.tools.dispatch(&call.name, call.args.clone()).await {
-                            Ok(r) => (r, true),
-                            Err(e) => (format!("Error in tool '{}': {}", call.name, e), false),
-                        }
-                    }
-                    .instrument(span_clone)
-                    .await
-                };
-
-                tool_span.record("tool.success", is_ok);
-                if !is_ok {
-                    tool_span.record("tool.error", result.as_str());
-                }
-                let preview = if result.len() > 2048 {
-                    format!("{}... (truncated)", &result[..2048])
-                } else {
-                    result.clone()
-                };
-                tool_span.record("tool.output", preview.as_str());
-
-                results.push((call, result));
+                .unwrap_or(false);
+            if requires_confirm {
+                serial_calls.push((idx, call));
+            } else {
+                parallel_calls.push((idx, call));
             }
-            results
-        } else {
+        }
+
+        let mut ordered_results: Vec<Option<(ToolCall, String)>> = vec![None; total];
+
+        // 1. Run all read-only tools concurrently via tokio::spawn
+        if !parallel_calls.is_empty() {
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send(format!(
-                    "\x1b[SRunning {} tools concurrently...",
-                    calls.len()
-                ));
+                let _ = tx.send("\x02".to_string());
+                if parallel_calls.len() == 1 {
+                    let _ = tx.send(format!("\x1b[SExecuting {}...", parallel_calls[0].1.name));
+                } else {
+                    let _ = tx.send(format!(
+                        "\x1b[SRunning {} read-only tools concurrently...",
+                        parallel_calls.len()
+                    ));
+                }
             }
-            let mut handles = Vec::new();
-            for call in &calls {
+
+            let mut handles = Vec::with_capacity(parallel_calls.len());
+            for (idx, call) in parallel_calls {
                 let name = call.name.clone();
                 let args = call.args.clone();
                 let id = call.id.clone();
@@ -471,37 +428,109 @@ impl Engine {
 
                 handles.push(tokio::spawn(
                     async move {
-                        let (res, is_ok) = match registry.dispatch(&name, args).await {
-                            Ok(r) => (r, true),
-                            Err(e) => (format!("Error in tool '{}': {}", name, e), false),
+                        let dispatch_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
+                            registry.dispatch(&name, args),
+                        )
+                        .await;
+                        let (res, is_ok) = match dispatch_res {
+                            Ok(Ok(r)) => (r, true),
+                            Ok(Err(e)) => (format!("Error in tool '{}': {}", name, e), false),
+                            Err(_) => (
+                                format!(
+                                    "Error in tool '{}': timed out after {}s",
+                                    name, TOOL_TIMEOUT_SECS
+                                ),
+                                false,
+                            ),
                         };
                         tool_span.record("tool.success", is_ok);
                         if !is_ok {
                             tool_span.record("tool.error", res.as_str());
                         }
                         let preview = if res.len() > 2048 {
-                            format!("{}... (truncated)", &res[..2048])
+                            format!("{}... (truncated)", &res[..res.floor_char_boundary(2048)])
                         } else {
                             res.clone()
                         };
                         tool_span.record("tool.output", preview.as_str());
-                        res
+                        (idx, call, res)
                     }
                     .instrument(span_for_instrument),
                 ));
             }
 
-            let mut results = Vec::new();
-            for (call, handle) in calls.into_iter().zip(handles) {
-                let result = match handle.await {
-                    Ok(r) => r,
-                    Err(e) => format!("Task join error: {}", e),
-                };
-                results.push((call, result));
+            for handle in handles {
+                match handle.await {
+                    Ok((idx, call, res)) => {
+                        ordered_results[idx] = Some((call, res));
+                    }
+                    Err(e) => {
+                        tracing::error!("Parallel tool task join error: {}", e);
+                    }
+                }
             }
-            results
-        };
+        }
 
+        // 2. Run confirmation/mutating tools sequentially in original order
+        for (idx, call) in serial_calls {
+            if let Some(ref tx) = stream_tx {
+                let _ = tx.send("\x03".to_string());
+            }
+
+            let tool_span = tracing::info_span!(
+                "tool_call",
+                tool.name = %call.name,
+                tool.id = %call.id,
+                tool.args = %call.args,
+                tool.success = tracing::field::Empty,
+                tool.output = tracing::field::Empty,
+                tool.error = tracing::field::Empty,
+                dataset.is_training_signal = true,
+            );
+
+            let (result, is_ok) = {
+                let span_clone = tool_span.clone();
+                async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(TOOL_TIMEOUT_SECS),
+                        self.tools.dispatch(&call.name, call.args.clone()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => (r, true),
+                        Ok(Err(e)) => (format!("Error in tool '{}': {}", call.name, e), false),
+                        Err(_) => (
+                            format!(
+                                "Error in tool '{}': timed out after {}s",
+                                call.name, TOOL_TIMEOUT_SECS
+                            ),
+                            false,
+                        ),
+                    }
+                }
+                .instrument(span_clone)
+                .await
+            };
+
+            tool_span.record("tool.success", is_ok);
+            if !is_ok {
+                tool_span.record("tool.error", result.as_str());
+            }
+            let preview = if result.len() > 2048 {
+                format!(
+                    "{}... (truncated)",
+                    &result[..result.floor_char_boundary(2048)]
+                )
+            } else {
+                result.clone()
+            };
+            tool_span.record("tool.output", preview.as_str());
+
+            ordered_results[idx] = Some((call, result));
+        }
+
+        let results = ordered_results.into_iter().flatten().collect();
         (results, total)
     }
 
@@ -535,7 +564,7 @@ impl Engine {
             output_len = tracing::field::Empty,
             tool_calls_count = tracing::field::Empty,
             steps_count = tracing::field::Empty,
-            sona_quality = tracing::field::Empty,
+            turn_quality = tracing::field::Empty,
             dataset.is_training_signal = true,
             dataset.quality_tier = tracing::field::Empty,
             dataset.tools_used = tracing::field::Empty,
@@ -560,18 +589,6 @@ impl Engine {
         let mut turn_healer_retries: usize = 0;
         let mut turn_compaction_fired = false;
         let mut turn_steps: usize = 0;
-
-        let query_embedding = if let Some(ref mut memory_engine) = self.memory {
-            memory_engine
-                .embed_text(input)
-                .unwrap_or_else(|_| vec![0.0; 384])
-        } else {
-            vec![0.0; 384]
-        };
-        let sona_trajectory = self
-            .sona
-            .as_deref()
-            .map(|s| s.begin_trajectory(query_embedding.clone()));
 
         // ── Check Greetings Cache (Lexical check) ─────────────────────────────
         let cleaned = input.trim().to_lowercase();
@@ -680,22 +697,14 @@ impl Engine {
             }
             if let Ok(workspace_dir) = std::env::current_dir() {
                 let workspace_str = workspace_dir.to_string_lossy().to_string();
-                if let Ok(matches) =
-                    memory_engine.search(input, self.sona.as_deref(), &workspace_str, 5)
-                {
+                if let Ok(matches) = memory_engine.search(input, &workspace_str, 5) {
                     if !matches.is_empty() {
                         if let Some(ref tx) = stream_tx {
                             let bullet = style("◆").color256(81);
-                            let sona_hint = if self.sona.is_some() {
-                                format!(" {}", style("(adapted via Micro-LoRA)").color256(243))
-                            } else {
-                                String::new()
-                            };
                             let msg = format!(
-                                "  {} Memory: Found {} relevant workspace memories{}",
+                                "  {} Memory: Found {} relevant workspace memories",
                                 bullet,
                                 style(matches.len()).bold().color256(253),
-                                sona_hint
                             );
                             let _ = tx.send(format!("\x1b[T{}", msg));
                         }
@@ -788,10 +797,8 @@ impl Engine {
             collector.record(m);
         }
 
-        // Finalize SONA Trajectory
-        let mut recorded_quality: Option<f32> = None;
-        if let (Some(sona_engine), Some(mut trajectory)) = (self.sona.clone(), sona_trajectory) {
-            let is_err = result.is_err();
+        // Compute plain heuristic turn quality for Logfire telemetry / dataset.quality_tier
+        let recorded_quality: Option<f32> = {
             let mut quality = 1.0f32;
             quality -= (turn_healer_retries as f32) * 0.15;
             if turn_compaction_fired {
@@ -799,73 +806,11 @@ impl Engine {
             }
             let step_penalty = (turn_steps as f32 / 20.0).min(0.3);
             quality -= step_penalty;
-            if is_err {
+            if result.is_err() {
                 quality = 0.0;
             }
-            let final_quality = quality.clamp(0.0, 1.0);
-            recorded_quality = Some(final_quality);
-
-            // Compute target embedding based on retrieved memories
-            let mut avg_target = vec![0.0f32; 384];
-            let mut count = 0;
-            if let Some(ref mut memory_engine) = self.memory {
-                for text in &retrieved_texts {
-                    if let Ok(emb) = memory_engine.embed_text(text) {
-                        for (i, val) in emb.iter().enumerate() {
-                            avg_target[i] += val;
-                        }
-                        count += 1;
-                    }
-                }
-            }
-            if count > 0 {
-                for val in avg_target.iter_mut() {
-                    *val /= count as f32;
-                }
-            } else {
-                avg_target = query_embedding.clone();
-            }
-
-            // Train the LoRA projection to map from the query embedding to the target (successful document centroid)
-            trajectory.add_step(query_embedding, avg_target, final_quality);
-            trajectory.set_model_route(self.model.model_name());
-
-            sona_engine.end_trajectory(trajectory, final_quality);
-            if let Some(ref tx) = stream_tx_clone {
-                let sona_tag = style("sona").color256(242);
-                let quality_colored = if final_quality > 0.8 {
-                    style(format!("{:.2}", final_quality)).green()
-                } else if final_quality > 0.5 {
-                    style(format!("{:.2}", final_quality)).yellow()
-                } else {
-                    style(format!("{:.2}", final_quality)).red()
-                };
-                let _ = tx.send(format!(
-                    "\x1b[T  {} [sona] quality {}",
-                    style("·").color256(242),
-                    quality_colored
-                ));
-                let sona_clone = sona_engine.clone();
-                let tx_clone = tx.clone();
-                let sona_tag_clone = sona_tag.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Some(log_msg) = sona_clone.tick() {
-                        let _ = tx_clone.send(format!(
-                            "\x1b[T  {} Background loop tick: {}",
-                            sona_tag_clone,
-                            style(log_msg).color256(117)
-                        ));
-                    }
-                });
-            } else {
-                let sona_clone = sona_engine.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Some(log_msg) = sona_clone.tick() {
-                        tracing::info!("{}", log_msg);
-                    }
-                });
-            }
-        }
+            Some(quality.clamp(0.0, 1.0))
+        };
 
         let span = tracing::Span::current();
         let is_ok = result.is_ok();
@@ -888,7 +833,7 @@ impl Engine {
         span.record("tool_calls_count", turn_tool_calls);
         span.record("steps_count", turn_steps);
         if let Some(q) = recorded_quality {
-            span.record("sona_quality", q as f64);
+            span.record("turn_quality", q as f64);
         }
 
         let quality_tier = match recorded_quality {
@@ -963,8 +908,15 @@ impl Engine {
                     for (_name, tool) in &self.core_tools {
                         new_tools.register_arc(tool.clone());
                     }
-                    // Register all active MCP tools
+                    // Register all active MCP tools (never allow shadowing core built-ins)
                     for active_t in &state.active_tools {
+                        if self.core_tools.contains_key(active_t) {
+                            tracing::warn!(
+                                tool = %active_t,
+                                "Ignoring MCP tool that collides with a core built-in tool"
+                            );
+                            continue;
+                        }
                         if let Some(tool) = state.all_mcp_tools.get(active_t) {
                             new_tools.register_arc(tool.clone());
                         }
@@ -1453,5 +1405,120 @@ mod tests {
         assert_eq!(parsed.2, 42);
         assert_eq!(parsed.3, "data:image/png;base64,AAAA");
         assert!(parse_image_attachment("plain text output").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mixed_batch_parallel_dispatch_preserves_order() {
+        use crate::tools::Tool;
+        use async_trait::async_trait;
+        use std::time::{Duration, Instant};
+
+        struct SlowReadTool {
+            name: &'static str,
+            delay_ms: u64,
+        }
+
+        #[async_trait]
+        impl Tool for SlowReadTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "slow read"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            async fn call(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                Ok(format!("ok:{}", self.name))
+            }
+        }
+
+        struct ConfirmTool;
+
+        #[async_trait]
+        impl Tool for ConfirmTool {
+            fn name(&self) -> &str {
+                "confirm_op"
+            }
+            fn description(&self) -> &str {
+                "confirm op"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            fn requires_confirmation(&self) -> bool {
+                true
+            }
+            async fn call(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                Ok("ok:confirm_op".to_string())
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowReadTool {
+            name: "read_a",
+            delay_ms: 120,
+        });
+        reg.register(ConfirmTool);
+        reg.register(SlowReadTool {
+            name: "read_c",
+            delay_ms: 120,
+        });
+
+        let model = Box::new(crate::model::OpenAiCompatibleAdapter::new(
+            crate::config::AppConfig::default(),
+        ));
+        let session = crate::core::persistence::Session::new(None).unwrap();
+        let budget = crate::core::context::ContextBudget::new(4096, "sys", &[], 512);
+        let dynamic_registry = Arc::new(std::sync::Mutex::new(
+            crate::tools::DynamicRegistryState::default(),
+        ));
+        let engine = Engine::new(
+            model,
+            ContextManager::new(budget),
+            reg,
+            session,
+            std::collections::HashMap::new(),
+            dynamic_registry,
+        );
+
+        let calls = vec![
+            ToolCall {
+                id: "1".into(),
+                name: "read_a".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                id: "2".into(),
+                name: "confirm_op".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                id: "3".into(),
+                name: "read_c".into(),
+                args: json!({}),
+            },
+        ];
+
+        let start = Instant::now();
+        let (results, count) = engine.dispatch_tools(calls, None).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(count, 3);
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0.id, "1");
+        assert_eq!(results[0].1, "ok:read_a");
+        assert_eq!(results[1].0.id, "2");
+        assert_eq!(results[1].1, "ok:confirm_op");
+        assert_eq!(results[2].0.id, "3");
+        assert_eq!(results[2].1, "ok:read_c");
+        // read_a (120ms) and read_c (120ms) must run concurrently (< 210ms total)
+        assert!(
+            elapsed < Duration::from_millis(210),
+            "expected concurrent execution of read-only tools, took {:?}",
+            elapsed
+        );
     }
 }

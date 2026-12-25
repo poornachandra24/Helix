@@ -150,6 +150,8 @@ cargo run -- -vv
 | `/resume <id>` | Load a past session into the active context |
 | `/memory [query]` | Search/manage semantic memory (`--clear` to wipe) |
 | `/thinking [level]` | Set or show reasoning effort (`low`, `medium`, `high`, `off`, or token budget) |
+| `/auto [on\|off\|toggle]` | Toggle autonomous execution mode (auto-approve tool calls) in the REPL; displays `[auto]` in the prompt |
+| `/mcp` | Show connected MCP servers, registered tools, and initialization status |
 | `/telemetry [on\|off\|status]` | Toggle or configure Logfire OpenTelemetry tracing and token management |
 | `/optimize` | Force SONA neural adaptation & parameter consolidation |
 | `/exit` \| `/quit` | Exit the REPL session |

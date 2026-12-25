@@ -25,7 +25,6 @@ pub fn print_banner(
     config: &config::AppConfig,
     session_id: &str,
     memory_size: usize,
-    patterns_count: usize,
     context_limit: usize,
     registered_skills: &[String],
     registered_mcps: &[String],
@@ -45,20 +44,11 @@ pub fn print_banner(
     ];
 
     println!();
-    // Print logo side-by-side with retrieval tuning indicators
-    let neural_status = if patterns_count > 0 {
-        format!("{} patterns adapted", patterns_count)
-            .green()
-            .bold()
-            .to_string()
-    } else {
-        "initialized".dimmed().to_string()
-    };
-
+    // Print logo side-by-side with concise hybrid memory info
     let status_lines = [
         "".to_string(),
-        format!("   ⚙️ {}", "RETRIEVAL TUNING:".bold().white()),
-        format!("    └─ Query Alignment:  {}", neural_status),
+        format!("   ◆ {}", "HYBRID MEMORY:".bold().white()),
+        format!("    └─ Vector + FTS5:    {}", "turbovec / RRF".cyan()),
         "".to_string(),
         "".to_string(),
         "".to_string(),
@@ -146,7 +136,7 @@ pub fn print_banner(
         Cell::new("─────────────────────────────────────").fg(Color::DarkGrey),
     ]);
 
-    // Row 7, 8, 9: Session ID, Memory Size, Sona State
+    // Row 7, 8: Session ID, Memory Size
     table.add_row(vec![
         Cell::new("SESSION ID")
             .fg(Color::DarkGrey)
@@ -159,13 +149,6 @@ pub fn print_banner(
             .fg(Color::DarkGrey)
             .add_attribute(Attribute::Bold),
         Cell::new(&mem_str).fg(Color::White),
-    ]);
-    let sona_str = format!("{} patterns learned", patterns_count);
-    table.add_row(vec![
-        Cell::new("SONA STATE")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&sona_str).fg(Color::White),
     ]);
 
     let skills_str = if registered_skills.is_empty() {
@@ -314,41 +297,11 @@ pub fn count_omitted_turns(messages: &[serde_json::Value]) -> usize {
     total
 }
 
-pub fn load_sona_state(data_dir: &std::path::Path, sona: &ruvector_sona::SonaEngine) {
-    let state_path = data_dir.join("sona_state.json");
-    if state_path.exists()
-        && let Ok(json) = std::fs::read_to_string(&state_path)
-    {
-        let _ = sona.coordinator().load_state(&json);
-    }
-    let weights_path = data_dir.join("sona_weights.json");
-    if weights_path.exists()
-        && let Ok(json) = std::fs::read_to_string(&weights_path)
-        && let Ok((down, up)) = serde_json::from_str::<(Vec<f32>, Vec<f32>)>(&json)
-    {
-        let _ = sona.coordinator().restore_micro_lora_weights(down, up);
-    }
-}
-
-pub fn save_sona_state(data_dir: &std::path::Path, sona: &ruvector_sona::SonaEngine) {
-    let state_path = data_dir.join("sona_state.json");
-    let json_state = sona.coordinator().serialize_state();
-    let _ = std::fs::write(state_path, json_state);
-
-    let weights_path = data_dir.join("sona_weights.json");
-    let weights = sona.coordinator().get_micro_lora_weights();
-    if let Ok(json_weights) = serde_json::to_string(&weights) {
-        let _ = std::fs::write(weights_path, json_weights);
-    }
-}
-
 pub fn print_status_card(
     session_id: &str,
     model_name: &str,
     memory_size: usize,
-    sona: Option<&ruvector_sona::SonaEngine>,
     active_skills: &[String],
-    full_diagnostics: bool,
 ) {
     use comfy_table::modifiers::UTF8_ROUND_CORNERS;
     use comfy_table::presets::UTF8_BORDERS_ONLY;
@@ -397,17 +350,6 @@ pub fn print_status_card(
             .add_attribute(Attribute::Bold),
         Cell::new(&mem_str).fg(Color::White),
     ]);
-    let patterns_count = sona
-        .as_ref()
-        .map(|s| s.stats().patterns_stored)
-        .unwrap_or(0);
-    let sona_str = format!("{} patterns learned", patterns_count);
-    table.add_row(vec![
-        Cell::new("SONA State")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&sona_str).fg(Color::White),
-    ]);
     let skills_str = if active_skills.is_empty() {
         "none loaded".to_string()
     } else {
@@ -440,64 +382,17 @@ pub fn print_status_card(
             .add_attribute(Attribute::Bold),
         Cell::new(tele_text).fg(tele_color),
     ]);
-
-    if full_diagnostics {
-        // Row 7: Separator
-        table.add_row(vec![
-            Cell::new("──────────────────").fg(Color::DarkGrey),
-            Cell::new("────────────────────────────────────────").fg(Color::DarkGrey),
-        ]);
-
-        // Row 8: Section Header
-        table.add_row(vec![
-            Cell::new("OPTIMIZATION & RETRIEVAL TUNING DIAGNOSTICS")
-                .fg(Color::Cyan)
-                .add_attribute(Attribute::Bold),
-            Cell::new(""),
-        ]);
-
-        // Row 9: Separator
-        table.add_row(vec![
-            Cell::new("──────────────────").fg(Color::DarkGrey),
-            Cell::new("────────────────────────────────────────").fg(Color::DarkGrey),
-        ]);
-
-        let ewc_tasks = sona.as_ref().map(|s| s.stats().ewc_tasks).unwrap_or(0);
-        let buf_rate = sona
-            .as_ref()
-            .map(|s| s.stats().buffer_success_rate * 100.0)
-            .unwrap_or(0.0);
-        let consolidation = format!("{} tasks, {:.1}% buffer success", ewc_tasks, buf_rate);
-        table.add_row(vec![
-            Cell::new("Consolidation")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&consolidation).fg(Color::White),
-        ]);
-
-        let lambda = sona.as_ref().map(|s| s.config().ewc_lambda).unwrap_or(0.0);
-        let lambda_str = format!("{:.1}", lambda);
-        table.add_row(vec![
-            Cell::new("EWC Lambda")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&lambda_str).fg(Color::White),
-        ]);
-
-        let micro_rank = sona
-            .as_ref()
-            .map(|s| s.config().micro_lora_rank)
-            .unwrap_or(0);
-        let micro_dim = sona.as_ref().map(|s| s.config().hidden_dim).unwrap_or(0);
-        let micro_params = micro_dim * micro_rank * 2;
-        let micro_status = format!("Rank {}, {} active params", micro_rank, micro_params);
-        table.add_row(vec![
-            Cell::new("Micro-LoRA")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&micro_status).fg(Color::White),
-        ]);
-    }
+    let (exec_text, exec_color) = if is_auto_approve() {
+        ("Autonomous (auto-approve ON)", Color::Yellow)
+    } else {
+        ("Interactive (confirm actions)", Color::Green)
+    };
+    table.add_row(vec![
+        Cell::new("Execution Mode")
+            .fg(Color::DarkGrey)
+            .add_attribute(Attribute::Bold),
+        Cell::new(exec_text).fg(exec_color),
+    ]);
 
     println!("{table}");
 }

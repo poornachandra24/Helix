@@ -146,7 +146,7 @@
 //! Helix is built on top of many incredible open-source libraries and crates from the Rust ecosystem:
 //!
 //! *   **Semantic Indexing**: `fastembed` for local ONNX text embeddings, and [turbovec](https://github.com/RyanCodrai/turbovec) by Ryan Codrai for fast, memory-mapped vector search.
-//! *   **Self-Optimizing Neural Architecture (SONA)**: `ruvector-sona` for runtime-adaptive context query alignment.
+//! *   **Hybrid Semantic Memory**: `turbovec` quantized vectors + SQLite FTS5 lexical search + `fastembed` offline embeddings.
 //! *   **OpenTelemetry & Observability**: `opentelemetry`, `opentelemetry-otlp`, and `logfire` powering distributed tracing, structured SFT/DPO trajectory logging, and Logfire cloud dashboards.
 //! *   **Model Context Protocol (MCP)**: `rmcp` client capabilities for spawning context and tool servers.
 //! *   **WASM Sandboxing**: `wasmi` and `wasmi_wasi` for running secure, isolated WebAssembly client code.

@@ -19,7 +19,7 @@ use chrono::Local;
 
 use super::helpers::{
     build_context, build_model, build_system_prompt, build_tool_registry, count_omitted_turns,
-    init_mcp_tools, load_sona_state, print_banner, print_status_card, save_sona_state, wrap_text,
+    init_mcp_tools, print_banner, print_status_card, wrap_text,
 };
 
 static PROVIDER_MODELS: std::sync::OnceLock<
@@ -213,7 +213,7 @@ fn print_help() {
         ("/help", "show this command guide"),
         (
             "/status",
-            "show active model, context budget, SONA & optimization stats",
+            "show active model, context budget, memory & execution mode",
         ),
         ("/clear", "reset current chat history context"),
         (
@@ -240,8 +240,12 @@ fn print_help() {
             "set or show reasoning effort/budget (low, medium, high, off, or tokens)",
         ),
         (
-            "/optimize",
-            "force SONA neural adaptation & parameter consolidation",
+            "/auto [on|off|toggle]",
+            "toggle autonomous execution mode (auto-approve tool calls)",
+        ),
+        (
+            "/mcp",
+            "show connected MCP servers, tools, and initialization status",
         ),
         (
             "/telemetry | /trace [on|off]",
@@ -264,7 +268,7 @@ fn get_matching_commands_inline(input: &str, config: &config::AppConfig) -> Vec<
         ("/help".to_string(), "show this command guide".to_string()),
         (
             "/status".to_string(),
-            "show active model, context budget, SONA & optimization stats".to_string(),
+            "show active model, context budget, memory & execution mode".to_string(),
         ),
         (
             "/clear".to_string(),
@@ -304,8 +308,12 @@ fn get_matching_commands_inline(input: &str, config: &config::AppConfig) -> Vec<
             "set or show reasoning level (low, medium, high, off, or integer budget)".to_string(),
         ),
         (
-            "/optimize".to_string(),
-            "force SONA neural adaptation & parameter consolidation".to_string(),
+            "/auto".to_string(),
+            "toggle autonomous execution mode (on, off, toggle, status)".to_string(),
+        ),
+        (
+            "/mcp".to_string(),
+            "show connected MCP servers, tools, and initialization status".to_string(),
         ),
         (
             "/telemetry".to_string(),
@@ -630,7 +638,7 @@ impl Drop for RawModeGuard {
 
 pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<String>) -> Result<()> {
     populate_model_cache(&app_config);
-    // Banner is printed after engine is built so we can pass session/memory/SONA info
+    // Banner is printed after engine is built so we can pass session/memory info
     let start_time = chrono::Local::now();
 
     let data_dir = config::get_data_dir()?;
@@ -646,7 +654,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
 
     let mcp_config_path = std::path::Path::new("mcp_config.json");
     let user_mcp_config_path = config::get_config_dir()?.join("mcp_config.json");
-    let active_mcp_path = if mcp_config_path.exists() {
+    let mut active_mcp_path = if mcp_config_path.exists() {
         mcp_config_path.to_path_buf()
     } else {
         user_mcp_config_path
@@ -737,17 +745,8 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
     .await;
     let model = build_model(&app_config);
 
-    let sona_config = ruvector_sona::SonaConfig {
-        hidden_dim: 384,
-        embedding_dim: 384,
-        ..Default::default()
-    };
-    let sona_engine = ruvector_sona::SonaEngine::with_config(sona_config);
-    load_sona_state(&data_dir, &sona_engine);
-
     let mut engine = engine::Engine::new(model, context, tools, session, core_tools, dynamic_state)
-        .with_memory(memory_engine)
-        .with_sona(sona_engine);
+        .with_memory(memory_engine);
 
     if let Some(r_id) = &resume_id {
         match persistence::list_sessions() {
@@ -801,16 +800,10 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
 
     // Print combined startup banner with all session details in a single card
     let memory_size = engine.memory.as_ref().map(|m| m.size()).unwrap_or(0);
-    let patterns_count = engine
-        .sona
-        .as_ref()
-        .map(|s| s.stats().patterns_stored)
-        .unwrap_or(0);
     print_banner(
         &app_config,
         &engine.session.id,
         memory_size,
-        patterns_count,
         engine.context.budget.model_window,
         &registered_skills,
         &registered_mcps,
@@ -854,12 +847,20 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
         let mut selected_index: Option<usize> = None;
         let mut history_nav_idx: Option<usize> = None;
         let mut current_draft = String::new();
-        let prompt_width = 18 + format!("{:.1}%", pct).len();
+        let auto_on = crate::cli::helpers::is_auto_approve();
+        let auto_badge = if auto_on {
+            format!(" {}", style("[auto]").yellow().bold())
+        } else {
+            String::new()
+        };
+        let auto_badge_width = if auto_on { 7 } else { 0 };
+        let prompt_width = 18 + auto_badge_width + format!("{:.1}%", pct).len();
 
         print!(
-            "\n{} {} {} {} ",
+            "\n{} {}{} {} {} ",
             style("◆").cyan(),
             style("helix").white().bold(),
+            auto_badge,
             style(format!("(ctx: {})", pct_color)).dimmed(),
             style("›").blue().bold()
         );
@@ -925,9 +926,10 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                                             print!("\x1b[?2004h");
                                             let _ = io::stdout().flush();
                                             print!(
-                                                "\r\x1b[K{} {} {} {} ",
+                                                "\r\x1b[K{} {}{} {} {} ",
                                                 style("◆").cyan(),
                                                 style("helix").white().bold(),
+                                                auto_badge,
                                                 style(format!("(ctx: {})", pct_color)).dimmed(),
                                                 style("›").blue().bold(),
                                             );
@@ -1127,6 +1129,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                                                 || chosen == "/use"
                                                 || chosen == "/memory"
                                                 || chosen == "/thinking"
+                                                || chosen == "/auto"
                                             {
                                                 chosen.push(' ');
                                             }
@@ -1257,26 +1260,6 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                 println!("{}", style(msg).green());
                 continue;
             }
-            "/optimize" | "/learn" => {
-                if let Some(ref sona) = engine.sona {
-                    println!(
-                        "\n  {}",
-                        style("SONA NEURAL ADAPTATION CONSOLIDATION").bold().cyan()
-                    );
-                    println!("  {}", style("─".repeat(50)).color256(240));
-                    print!("  ⦿ Compressing trajectories and training projection... ");
-                    std::io::stdout().flush()?;
-                    let result = sona.force_learn();
-                    println!("done.");
-                    println!("  {}", style(&result).green());
-
-                    // Save state after training
-                    save_sona_state(&data_dir, sona);
-                } else {
-                    println!("{}", style("✘ Error: SONA engine is not active.").red());
-                }
-                continue;
-            }
             "/status" => {
                 let memory_size = engine.memory.as_ref().map(|m| m.size()).unwrap_or(0);
                 let active_skills_list = {
@@ -1289,9 +1272,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                     &engine.session.id,
                     engine.model.model_name(),
                     memory_size,
-                    engine.sona.as_deref(),
                     &active_skills_list,
-                    true,
                 );
 
                 let budget = &engine.context.budget;
@@ -1501,7 +1482,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                     }
                 } else {
                     println!("\nSearching memories for '{}'...", raw_arg);
-                    match memory_engine.search(raw_arg, None, &workspace_str, 5) {
+                    match memory_engine.search(raw_arg, &workspace_str, 5) {
                         Ok(matches) => {
                             if matches.is_empty() {
                                 println!("  No matches found.");
@@ -2033,6 +2014,125 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             continue;
         }
 
+        // ── /auto [on|off|toggle|status] ──────────────────────
+        if trimmed == "/auto" || trimmed.starts_with("/auto ") {
+            let arg = trimmed
+                .strip_prefix("/auto")
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            match arg.as_str() {
+                "on" | "enable" | "true" => {
+                    crate::cli::helpers::set_auto_approve(true);
+                    println!(
+                        "\n  {} Autonomous execution {}. Tools will execute without confirmation prompts.\n",
+                        style("⚡").yellow().bold(),
+                        style("ENABLED").yellow().bold()
+                    );
+                }
+                "off" | "disable" | "false" => {
+                    crate::cli::helpers::set_auto_approve(false);
+                    println!(
+                        "\n  {} Autonomous execution {}. Modifying tools will prompt for confirmation.\n",
+                        style("✔").green().bold(),
+                        style("DISABLED").green().bold()
+                    );
+                }
+                "toggle" => {
+                    let next = !crate::cli::helpers::is_auto_approve();
+                    crate::cli::helpers::set_auto_approve(next);
+                    if next {
+                        println!(
+                            "\n  {} Autonomous execution {}. Tools will execute without confirmation prompts.\n",
+                            style("⚡").yellow().bold(),
+                            style("ENABLED").yellow().bold()
+                        );
+                    } else {
+                        println!(
+                            "\n  {} Autonomous execution {}. Modifying tools will prompt for confirmation.\n",
+                            style("✔").green().bold(),
+                            style("DISABLED").green().bold()
+                        );
+                    }
+                }
+                "" | "status" => {
+                    let active = crate::cli::helpers::is_auto_approve();
+                    println!(
+                        "\n  {}\n  {}",
+                        style("EXECUTION MODE").bold().cyan(),
+                        style("─".repeat(50)).color256(240)
+                    );
+                    if active {
+                        println!(
+                            "  Current mode: {} (auto-approve ON)",
+                            style("Autonomous").yellow().bold()
+                        );
+                    } else {
+                        println!(
+                            "  Current mode: {} (prompts before mutating actions)",
+                            style("Interactive").green().bold()
+                        );
+                    }
+                    println!("\n  Usage:");
+                    println!("    /auto on      - Enable autonomous execution (skip prompts)");
+                    println!("    /auto off     - Return to interactive confirmation mode");
+                    println!("    /auto toggle  - Flip current execution mode\n");
+                }
+                _ => {
+                    println!(
+                        "\n  {}\n",
+                        style("✘ Usage: /auto [on|off|toggle|status]").red()
+                    );
+                }
+            }
+            continue;
+        }
+
+        // ── /mcp ──────────────────────────────────────────────
+        if trimmed == "/mcp" || trimmed.starts_with("/mcp ") {
+            println!(
+                "\n  {}\n  {}",
+                style("MCP SERVER & TOOL STATUS").bold().cyan(),
+                style("─".repeat(50)).color256(240)
+            );
+            println!(
+                "  Config path: {}",
+                style(active_mcp_path.display()).dimmed()
+            );
+            if _mcp_registry.statuses.is_empty() {
+                println!("  {}", style("No MCP servers configured.").dimmed());
+            } else {
+                for status in &_mcp_registry.statuses {
+                    if status.connected {
+                        let tools_desc = if status.tool_names.is_empty() {
+                            "0 tools".to_string()
+                        } else {
+                            format!(
+                                "{} tool(s): {}",
+                                status.tool_names.len(),
+                                status.tool_names.join(", ")
+                            )
+                        };
+                        println!(
+                            "  {} {} — {}",
+                            style("●").green().bold(),
+                            style(&status.name).white().bold(),
+                            tools_desc
+                        );
+                    } else {
+                        println!(
+                            "  {} {} — {}",
+                            style("●").red().bold(),
+                            style(&status.name).white().bold(),
+                            style(status.error.as_deref().unwrap_or("disconnected")).red()
+                        );
+                    }
+                }
+            }
+            println!();
+            continue;
+        }
+
         if trimmed.is_empty() {
             continue;
         }
@@ -2325,18 +2425,22 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             let _ = m.flush_to_disk(&state_dir.join("sessions"));
         }
 
-        // Save SONA state after every turn
-        if let Some(ref sona) = engine.sona {
-            save_sona_state(&data_dir, sona);
-        }
-
-        // Check if MCP configuration file was modified during the turn (Safe Reload Scheduler)
-        let current_mcp_modified = active_mcp_path
+        // Re-resolve active mcp_config.json path so newly created ./mcp_config.json is detected
+        let local_mcp = std::path::Path::new("mcp_config.json");
+        let resolved_mcp_path = if local_mcp.exists() {
+            local_mcp.to_path_buf()
+        } else {
+            config::get_config_dir()
+                .map(|d| d.join("mcp_config.json"))
+                .unwrap_or_else(|_| active_mcp_path.clone())
+        };
+        let path_changed = resolved_mcp_path != active_mcp_path;
+        let current_mcp_modified = resolved_mcp_path
             .metadata()
             .ok()
             .and_then(|m| m.modified().ok());
 
-        if current_mcp_modified != last_mcp_modified {
+        if path_changed || current_mcp_modified != last_mcp_modified {
             println!("\n🔄 [MCP] Detected changes in mcp_config.json. Scheduling safe reload...");
             match init_mcp_tools().await {
                 Ok((new_mcp_registry, mcp_tools)) => {
@@ -2361,6 +2465,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                         state.changed = true;
                     }
 
+                    active_mcp_path = resolved_mcp_path;
                     last_mcp_modified = current_mcp_modified;
                     println!("✔ [MCP] Configuration reloaded and tools updated successfully!");
                 }
