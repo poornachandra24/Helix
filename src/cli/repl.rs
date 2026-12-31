@@ -8,19 +8,24 @@ use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config;
+use crate::core::checkpoint;
 use crate::core::context;
 use crate::core::engine;
 use crate::core::metrics;
 use crate::core::persistence;
+use crate::core::prompt;
 use crate::memory;
 use crate::memory::skills;
+use crate::tools::policy;
 use crate::tools::sandbox;
 use chrono::Local;
 
+use super::editor::{Editor, Input};
 use super::helpers::{
-    build_context, build_model, build_system_prompt, build_tool_registry, count_omitted_turns,
-    init_mcp_tools, print_banner, print_status_card, wrap_text,
+    build_context, build_model, build_tool_registry, count_omitted_turns, init_mcp_tools,
+    print_banner, print_status_card, wrap_text,
 };
+use super::steer::Steering;
 
 static PROVIDER_MODELS: std::sync::OnceLock<
     std::sync::RwLock<std::collections::HashMap<String, Vec<String>>>,
@@ -220,6 +225,16 @@ fn print_help() {
             "/forget | /purge",
             "delete the last user/assistant turn from active history, session file, and memory",
         ),
+        ("/swarm <goal>", "split a large task among parallel agents"),
+        ("/verify", "run the project's tests now"),
+        (
+            "/undo",
+            "restore the files changed by the last turn (git repositories only)",
+        ),
+        (
+            "/permissions [clear]",
+            "show allow/deny rules, or drop approvals given this session",
+        ),
         ("/config", "reconfigure active provider / model"),
         ("/providers", "list configured API providers"),
         (
@@ -234,6 +249,10 @@ fn print_help() {
         (
             "/memory [query]",
             "search/manage semantic memory (use --clear to wipe)",
+        ),
+        (
+            "/ontology [cmd]",
+            "inspect/edit local user & workspace ontology (add, link, pin, forget)",
         ),
         (
             "/thinking [level]",
@@ -280,6 +299,22 @@ fn get_matching_commands_inline(input: &str, config: &config::AppConfig) -> Vec<
                 .to_string(),
         ),
         (
+            "/swarm ".to_string(),
+            "split a large task among parallel agents".to_string(),
+        ),
+        (
+            "/verify".to_string(),
+            "run the project's tests now".to_string(),
+        ),
+        (
+            "/undo".to_string(),
+            "restore the files changed by the last turn (git repositories only)".to_string(),
+        ),
+        (
+            "/permissions".to_string(),
+            "show allow/deny rules, or drop approvals given this session".to_string(),
+        ),
+        (
             "/config".to_string(),
             "reconfigure active provider / model".to_string(),
         ),
@@ -302,6 +337,10 @@ fn get_matching_commands_inline(input: &str, config: &config::AppConfig) -> Vec<
         (
             "/memory".to_string(),
             "search/manage semantic memory (use --clear to wipe)".to_string(),
+        ),
+        (
+            "/ontology".to_string(),
+            "inspect/edit local user & workspace ontology (add, link, pin, forget)".to_string(),
         ),
         (
             "/thinking".to_string(),
@@ -452,190 +491,6 @@ fn get_matching_commands_inline(input: &str, config: &config::AppConfig) -> Vec<
         .collect()
 }
 
-fn redraw_input_line(prompt_width: usize, input: &str, cursor_pos: usize) {
-    print!("\r\x1b[{}C\x1b[K{}", prompt_width, input);
-    let dist_from_end = input.len().saturating_sub(cursor_pos);
-    if dist_from_end > 0 {
-        print!("\x1b[{}D", dist_from_end);
-    }
-    let _ = io::stdout().flush();
-}
-
-fn clear_suggestions_inline(prev_suggestions_printed: &mut bool) -> io::Result<()> {
-    if !*prev_suggestions_printed {
-        return Ok(());
-    }
-    print!("\x1b7\r\n\x1b[J\x1b8");
-    io::stdout().flush()?;
-    *prev_suggestions_printed = false;
-    Ok(())
-}
-
-fn render_suggestions_inline(
-    input: &str,
-    selected_index: Option<usize>,
-    prev_suggestions_printed: &mut bool,
-    prompt_width: usize,
-    cursor_pos: usize,
-    config: &config::AppConfig,
-) -> io::Result<()> {
-    if !input.starts_with('/') {
-        if *prev_suggestions_printed {
-            clear_suggestions_inline(prev_suggestions_printed)?;
-        }
-        return Ok(());
-    }
-
-    let matches = get_matching_commands_inline(input, config);
-    if matches.is_empty() {
-        if *prev_suggestions_printed {
-            clear_suggestions_inline(prev_suggestions_printed)?;
-        }
-        return Ok(());
-    }
-
-    let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let term_cols = term_cols as usize;
-
-    // Windowing: display at most 5 items at a time to prevent screen flooding & scrolling
-    const MAX_VISIBLE: usize = 5;
-    let total_matches = matches.len();
-    let selected = selected_index
-        .unwrap_or(0)
-        .min(total_matches.saturating_sub(1));
-
-    let start_idx = if selected >= MAX_VISIBLE {
-        selected + 1 - MAX_VISIBLE
-    } else {
-        0
-    };
-    let end_idx = (start_idx + MAX_VISIBLE).min(total_matches);
-    let visible_count = end_idx - start_idx;
-
-    let has_scroll_hint = total_matches > MAX_VISIBLE;
-    let total_lines = 2 + visible_count + if has_scroll_hint { 1 } else { 0 };
-
-    // Prevent scrolling desynchronization: ensure there are enough blank lines below
-    if let Ok((_c, current_row)) = crossterm::cursor::position() {
-        let available_below = (term_rows as usize).saturating_sub(current_row as usize + 1);
-        if available_below < total_lines {
-            let needed = total_lines - available_below;
-            for _ in 0..needed {
-                print!("\r\n");
-            }
-            print!("\x1b[{}A", needed);
-            let col = prompt_width + cursor_pos;
-            print!("\r\x1b[{}C", col);
-            let _ = io::stdout().flush();
-        }
-    }
-
-    // Save cursor position on the prompt line (DEC Save Cursor)
-    print!("\x1b7");
-
-    // Header
-    let header_title = "SUGGESTED HELIX SYSTEM COMMANDS";
-    let header_nav = if total_matches > 1 {
-        format!(
-            "({}/{} - use ↑/↓ to scroll, Tab to select)",
-            selected + 1,
-            total_matches
-        )
-    } else {
-        "(Tab to select)".to_string()
-    };
-    print!(
-        "\r\n\x1b[2K  {} {}",
-        style(header_title).cyan().bold(),
-        style(header_nav).dimmed()
-    );
-
-    // Separator
-    let sep_len = term_cols.saturating_sub(6).min(50);
-    print!("\r\n\x1b[2K  {}", style("─".repeat(sep_len)).dimmed());
-
-    // Render items strictly clamped to terminal width so lines never wrap
-    let max_cmd_len = 20;
-    let max_desc_len = term_cols.saturating_sub(max_cmd_len + 12).max(10);
-
-    for (i, (cmd, desc)) in matches[start_idx..end_idx].iter().enumerate() {
-        let global_idx = start_idx + i;
-        let is_selected = selected_index == Some(global_idx);
-
-        let truncated_desc = if desc.len() > max_desc_len {
-            format!("{}...", &desc[..max_desc_len.saturating_sub(3)])
-        } else {
-            desc.to_string()
-        };
-
-        if is_selected {
-            print!(
-                "\r\n\x1b[2K  {} {:width$}  {}  {}",
-                style("▶").green().bold(),
-                style(cmd).green().bold(),
-                style("—").green(),
-                style(&truncated_desc).green().bold(),
-                width = max_cmd_len
-            );
-        } else {
-            print!(
-                "\r\n\x1b[2K    {:width$}  {}  {}",
-                style(cmd).cyan(),
-                style("—").color256(240),
-                style(&truncated_desc).white(),
-                width = max_cmd_len
-            );
-        }
-    }
-
-    // Scroll indicator footer if matches exceed window
-    if has_scroll_hint {
-        let more_above = start_idx > 0;
-        let more_below = end_idx < total_matches;
-        let hint = match (more_above, more_below) {
-            (true, true) => {
-                format!(
-                    "▲ {} more above | ▼ {} more below",
-                    start_idx,
-                    total_matches - end_idx
-                )
-            }
-            (true, false) => format!("▲ {} more above", start_idx),
-            (false, true) => format!("▼ {} more below", total_matches - end_idx),
-            _ => String::new(),
-        };
-        print!("\r\n\x1b[2K  {}", style(hint).dimmed());
-    }
-
-    // Clear any extra residual lines from previous renders
-    print!("\x1b[J");
-
-    // Restore cursor position back to prompt input position (DEC Restore Cursor)
-    print!("\x1b8");
-    io::stdout().flush()?;
-    *prev_suggestions_printed = true;
-
-    Ok(())
-}
-
-struct RawModeGuard;
-impl RawModeGuard {
-    fn new() -> Self {
-        let _ = crossterm::terminal::enable_raw_mode();
-        Self
-    }
-}
-impl Default for RawModeGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl Drop for RawModeGuard {
-    fn drop(&mut self) {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
-
 pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<String>) -> Result<()> {
     populate_model_cache(&app_config);
     // Banner is printed after engine is built so we can pass session/memory info
@@ -719,18 +574,21 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
     }
 
     let memory_dir = data_dir.join("memory");
-    let memory_engine = memory::HelixMemoryEngine::new(&memory_dir)?;
+    // Memory is optional: without its embedding model (e.g. offline first start) chat still works.
+    let memory_engine = if crate::cli::helpers::env_flag("HELIX_NO_MEMORY") {
+        None
+    } else {
+        memory::HelixMemoryEngine::new(&memory_dir)
+            .inspect_err(|e| eprintln!("⚠️  Semantic memory is off for this session: {e:#}"))
+            .ok()
+    };
 
-    let base_system = "You are an autonomous AI agent with access to tools. \
-        Use the tools provided to complete the user's goal. \
-        When you have a final answer, respond conversationally without calling any tools. \
-        CRITICAL FORMATTING RULES FOR TERMINAL ENVIRONMENT:\n\
-        1. DO NOT USE MARKDOWN TABLES (e.g. '| Header | Header |') because they get severely mangled and wrapped when displayed inside the terminal's narrow fixed-width box layout (typically 80-110 characters). Instead, represent tabular data using nested bullet points, bold key-value listings, or record blocks (e.g. '◆ Record 1:\n  * Key: Value').\n\
-        2. Keep horizontal lines and separators short. DO NOT output long horizontal line dashes like '------------------------------' or ASCII art. Keep horizontal dividers short, e.g., '---'.\n\
-        3. Prioritize concise, structured lists and paragraphs so the text reads beautifully on a terminal.\n\
-        4. When you need up-to-date facts, current news, search results, or information beyond your training cutoff (e.g. recent events, sports scores, or future events like the 2026 World Cup), you MUST use the 'web_search' tool FIRST. Do not guess, make up, or hallucinate details. Use 'web_search' to find search results, and then use 'web_fetch' on specific result URLs if you need to read the full page content.";
-
-    let system_prompt = base_system.to_string();
+    let workspace = std::env::current_dir()?;
+    let mut system_prompt = prompt::build(
+        prompt::Surface::Terminal,
+        app_config.sandbox_mode,
+        &workspace,
+    );
 
     // Shared HTTP client for model info lookups (separate from the inference client)
     let lookup_client = model_registry_build_lookup_client();
@@ -738,15 +596,23 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
     // Dynamically resolve context window from provider APIs / OpenRouter catalogue
     let context = build_context(
         &app_config,
-        base_system,
+        &system_prompt,
         &tools.descriptors(),
         &lookup_client,
     )
     .await;
     let model = build_model(&app_config);
 
-    let mut engine = engine::Engine::new(model, context, tools, session, core_tools, dynamic_state)
-        .with_memory(memory_engine);
+    let mut engine = engine::Engine::new(model, context, tools, session, core_tools, dynamic_state);
+    if let Some(memory) = &memory_engine {
+        memory.prepare(&workspace.to_string_lossy());
+    }
+    engine.memory = memory_engine;
+    engine.checkpoints = checkpoint::Checkpoints::new(&workspace);
+    engine.verifier = Some(crate::core::verify::Verifier::new(
+        sandbox.clone(),
+        app_config.verify.clone(),
+    ));
 
     if let Some(r_id) = &resume_id {
         match persistence::list_sessions() {
@@ -766,12 +632,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                             );
                             if !engine.global_messages.is_empty() {
                                 println!();
-                                for msg in &engine.global_messages {
-                                    let role = msg["role"].as_str().unwrap_or("user");
-                                    let content = msg["content"].as_str().unwrap_or("");
-                                    print_message(role, content);
-                                    println!();
-                                }
+                                print_history(&engine.global_messages);
                             }
                         }
                         Err(e) => println!(
@@ -802,26 +663,22 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
     let memory_size = engine.memory.as_ref().map(|m| m.size()).unwrap_or(0);
     print_banner(
         &app_config,
-        &engine.session.id,
         memory_size,
         engine.context.budget.model_window,
         &registered_skills,
         &registered_mcps,
     );
 
-    // Enable bracketed paste mode
-    print!("\x1b[?2004h");
-    let _ = io::stdout().flush();
-
-    let mut input_history: Vec<String> = Vec::new();
-    for msg in &engine.global_messages {
-        if msg["role"].as_str() == Some("user")
-            && let Some(c) = msg["content"].as_str()
-            && !c.trim().is_empty()
-        {
-            input_history.push(c.trim().to_string());
-        }
-    }
+    let earlier: Vec<String> = engine
+        .global_messages
+        .iter()
+        .filter_map(context::user_input)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut editor = Editor::new(earlier);
+    // Messages typed during a turn that ended before the model could read them.
+    let mut waiting = std::collections::VecDeque::<String>::new();
 
     loop {
         let msg_tokens: usize = engine
@@ -841,365 +698,62 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             style(format!("{:.1}%", pct)).color256(150)
         };
 
-        let mut input = String::new();
-        let mut cursor_pos = 0;
-        let mut prev_suggestions_printed = false;
-        let mut selected_index: Option<usize> = None;
-        let mut history_nav_idx: Option<usize> = None;
-        let mut current_draft = String::new();
-        let auto_on = crate::cli::helpers::is_auto_approve();
-        let auto_badge = if auto_on {
+        let auto_badge = if crate::cli::helpers::is_auto_approve() {
             format!(" {}", style("[auto]").yellow().bold())
         } else {
             String::new()
         };
-        let auto_badge_width = if auto_on { 7 } else { 0 };
-        let prompt_width = 18 + auto_badge_width + format!("{:.1}%", pct).len();
-
-        print!(
-            "\n{} {}{} {} {} ",
+        let prompt = format!(
+            "{} {}{} {} {} ",
             style("◆").cyan(),
             style("helix").white().bold(),
             auto_badge,
-            style(format!("(ctx: {})", pct_color)).dimmed(),
+            style(format!("(ctx: {pct_color})")).dimmed(),
             style("›").blue().bold()
         );
-        io::stdout().flush()?;
-
-        {
-            let _raw_guard = RawModeGuard::new();
-            print!("\x1b[?2004h");
-            let _ = io::stdout().flush();
-
-            loop {
-                let event = match tokio::task::spawn_blocking(crossterm::event::read).await {
-                    Ok(Ok(ev)) => ev,
-                    _ => {
-                        generate_and_save_reflection(&mut engine).await;
-                        exit_gracefully(&engine, start_time);
-                    }
-                };
-
-                match event {
-                    crossterm::event::Event::Key(key_event) => {
-                        if key_event
-                            .modifiers
-                            .contains(crossterm::event::KeyModifiers::CONTROL)
-                        {
-                            match key_event.code {
-                                crossterm::event::KeyCode::Char('c') => {
-                                    if !input.is_empty() {
-                                        clear_suggestions_inline(&mut prev_suggestions_printed)?;
-                                        input.clear();
-                                        cursor_pos = 0;
-                                        selected_index = None;
-                                        history_nav_idx = None;
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                        continue;
-                                    }
-                                    print!("\r\n");
-                                    clear_suggestions_inline(&mut prev_suggestions_printed)?;
-                                    print!("\x1b[?2004l");
-                                    let _ = io::stdout().flush();
-
-                                    let _ = crossterm::terminal::disable_raw_mode();
-                                    let confirm = dialoguer::Confirm::with_theme(
-                                        &dialoguer::theme::ColorfulTheme::default(),
-                                    )
-                                    .with_prompt("Do you want to exit?")
-                                    .default(false)
-                                    .show_default(true)
-                                    .interact_opt();
-                                    let _ = crossterm::terminal::enable_raw_mode();
-
-                                    match confirm {
-                                        Ok(Some(true)) => {
-                                            generate_and_save_reflection(&mut engine).await;
-                                            exit_gracefully(&engine, start_time);
-                                        }
-                                        _ => {
-                                            print!(
-                                                "{}\r\n",
-                                                style("Exiting cancelled. Returning to chat.")
-                                                    .dimmed()
-                                            );
-                                            print!("\x1b[?2004h");
-                                            let _ = io::stdout().flush();
-                                            print!(
-                                                "\r\x1b[K{} {}{} {} {} ",
-                                                style("◆").cyan(),
-                                                style("helix").white().bold(),
-                                                auto_badge,
-                                                style(format!("(ctx: {})", pct_color)).dimmed(),
-                                                style("›").blue().bold(),
-                                            );
-                                            io::stdout().flush()?;
-                                            redraw_input_line(prompt_width, &input, cursor_pos);
-                                        }
-                                    }
-                                    continue;
-                                }
-                                crossterm::event::KeyCode::Char('d') => {
-                                    if input.is_empty() {
-                                        print!("\r\n");
-                                        generate_and_save_reflection(&mut engine).await;
-                                        exit_gracefully(&engine, start_time);
-                                    }
-                                    continue;
-                                }
-                                crossterm::event::KeyCode::Char('u') => {
-                                    clear_suggestions_inline(&mut prev_suggestions_printed)?;
-                                    input.clear();
-                                    cursor_pos = 0;
-                                    selected_index = None;
-                                    history_nav_idx = None;
-                                    redraw_input_line(prompt_width, &input, cursor_pos);
-                                    continue;
-                                }
-                                crossterm::event::KeyCode::Char('a') => {
-                                    cursor_pos = 0;
-                                    redraw_input_line(prompt_width, &input, cursor_pos);
-                                    continue;
-                                }
-                                crossterm::event::KeyCode::Char('e') => {
-                                    cursor_pos = input.len();
-                                    redraw_input_line(prompt_width, &input, cursor_pos);
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            match key_event.code {
-                                crossterm::event::KeyCode::Char(c) => {
-                                    selected_index = None;
-                                    history_nav_idx = None;
-                                    input.insert(cursor_pos, c);
-                                    cursor_pos += 1;
-                                    redraw_input_line(prompt_width, &input, cursor_pos);
-                                    render_suggestions_inline(
-                                        &input,
-                                        selected_index,
-                                        &mut prev_suggestions_printed,
-                                        prompt_width,
-                                        cursor_pos,
-                                        &app_config,
-                                    )?;
-                                }
-                                crossterm::event::KeyCode::Backspace => {
-                                    selected_index = None;
-                                    history_nav_idx = None;
-                                    if cursor_pos > 0 {
-                                        cursor_pos -= 1;
-                                        input.remove(cursor_pos);
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                        render_suggestions_inline(
-                                            &input,
-                                            selected_index,
-                                            &mut prev_suggestions_printed,
-                                            prompt_width,
-                                            cursor_pos,
-                                            &app_config,
-                                        )?;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Delete => {
-                                    selected_index = None;
-                                    history_nav_idx = None;
-                                    if cursor_pos < input.len() {
-                                        input.remove(cursor_pos);
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                        render_suggestions_inline(
-                                            &input,
-                                            selected_index,
-                                            &mut prev_suggestions_printed,
-                                            prompt_width,
-                                            cursor_pos,
-                                            &app_config,
-                                        )?;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Left => {
-                                    if cursor_pos > 0 {
-                                        cursor_pos -= 1;
-                                        print!("\x1b[1D");
-                                        let _ = io::stdout().flush();
-                                    }
-                                }
-                                crossterm::event::KeyCode::Right => {
-                                    if cursor_pos < input.len() {
-                                        cursor_pos += 1;
-                                        print!("\x1b[1C");
-                                        let _ = io::stdout().flush();
-                                    }
-                                }
-                                crossterm::event::KeyCode::Home => {
-                                    if cursor_pos > 0 {
-                                        cursor_pos = 0;
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                    }
-                                }
-                                crossterm::event::KeyCode::End => {
-                                    if cursor_pos < input.len() {
-                                        cursor_pos = input.len();
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                    }
-                                }
-                                crossterm::event::KeyCode::Down => {
-                                    if prev_suggestions_printed {
-                                        let matches =
-                                            get_matching_commands_inline(&input, &app_config);
-                                        if !matches.is_empty() {
-                                            let next_idx = match selected_index {
-                                                Some(idx) => (idx + 1) % matches.len(),
-                                                None => 0,
-                                            };
-                                            selected_index = Some(next_idx);
-                                            render_suggestions_inline(
-                                                &input,
-                                                selected_index,
-                                                &mut prev_suggestions_printed,
-                                                prompt_width,
-                                                cursor_pos,
-                                                &app_config,
-                                            )?;
-                                        }
-                                    } else if let Some(idx) = history_nav_idx {
-                                        if idx + 1 < input_history.len() {
-                                            let new_idx = idx + 1;
-                                            history_nav_idx = Some(new_idx);
-                                            input = input_history[new_idx].clone();
-                                        } else {
-                                            history_nav_idx = None;
-                                            input = current_draft.clone();
-                                        }
-                                        cursor_pos = input.len();
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                    }
-                                }
-                                crossterm::event::KeyCode::Up => {
-                                    if prev_suggestions_printed {
-                                        let matches =
-                                            get_matching_commands_inline(&input, &app_config);
-                                        if !matches.is_empty() {
-                                            let next_idx = match selected_index {
-                                                Some(idx) => {
-                                                    if idx == 0 {
-                                                        matches.len() - 1
-                                                    } else {
-                                                        idx - 1
-                                                    }
-                                                }
-                                                None => matches.len() - 1,
-                                            };
-                                            selected_index = Some(next_idx);
-                                            render_suggestions_inline(
-                                                &input,
-                                                selected_index,
-                                                &mut prev_suggestions_printed,
-                                                prompt_width,
-                                                cursor_pos,
-                                                &app_config,
-                                            )?;
-                                        }
-                                    } else if !input_history.is_empty() {
-                                        let new_idx = match history_nav_idx {
-                                            None => {
-                                                current_draft = input.clone();
-                                                input_history.len().saturating_sub(1)
-                                            }
-                                            Some(0) => 0,
-                                            Some(idx) => idx - 1,
-                                        };
-                                        history_nav_idx = Some(new_idx);
-                                        input = input_history[new_idx].clone();
-                                        cursor_pos = input.len();
-                                        redraw_input_line(prompt_width, &input, cursor_pos);
-                                    }
-                                }
-                                crossterm::event::KeyCode::Tab => {
-                                    if input.starts_with('/') {
-                                        let matches =
-                                            get_matching_commands_inline(&input, &app_config);
-                                        if !matches.is_empty() {
-                                            let idx = selected_index
-                                                .unwrap_or(0)
-                                                .min(matches.len().saturating_sub(1));
-                                            let mut chosen = matches[idx].0.clone();
-                                            if chosen == "/resume"
-                                                || chosen == "/use"
-                                                || chosen == "/memory"
-                                                || chosen == "/thinking"
-                                                || chosen == "/auto"
-                                            {
-                                                chosen.push(' ');
-                                            }
-                                            input = chosen;
-                                            cursor_pos = input.len();
-                                            selected_index = None;
-                                            redraw_input_line(prompt_width, &input, cursor_pos);
-                                            render_suggestions_inline(
-                                                &input,
-                                                selected_index,
-                                                &mut prev_suggestions_printed,
-                                                prompt_width,
-                                                cursor_pos,
-                                                &app_config,
-                                            )?;
-                                        }
-                                    }
-                                }
-                                crossterm::event::KeyCode::Esc => {
-                                    if prev_suggestions_printed {
-                                        clear_suggestions_inline(&mut prev_suggestions_printed)?;
-                                        selected_index = None;
-                                    }
-                                }
-                                crossterm::event::KeyCode::Enter => {
-                                    if prev_suggestions_printed {
-                                        if let Some(idx) = selected_index {
-                                            let matches =
-                                                get_matching_commands_inline(&input, &app_config);
-                                            if idx < matches.len() {
-                                                input = matches[idx].0.clone();
-                                            }
-                                        }
-                                        clear_suggestions_inline(&mut prev_suggestions_printed)?;
-                                    }
-                                    print!("\r\n");
-                                    break;
-                                }
-                                _ => {}
-                            }
+        println!();
+        let input = if let Some(text) = waiting.pop_front() {
+            editor.remember(&text);
+            Ok(Input::Text(text))
+        } else {
+            editor
+                .read(&prompt, |typed| {
+                    let mut found = get_matching_commands_inline(typed, &app_config);
+                    for (name, _) in &mut found {
+                        let takes_argument = [
+                            "/resume",
+                            "/use",
+                            "/memory",
+                            "/ontology",
+                            "/thinking",
+                            "/auto",
+                        ];
+                        if takes_argument.contains(&name.as_str()) {
+                            name.push(' ');
                         }
                     }
-                    crossterm::event::Event::Paste(text) => {
-                        input.insert_str(cursor_pos, &text);
-                        cursor_pos += text.len();
-                        selected_index = None;
-                        history_nav_idx = None;
-                        redraw_input_line(prompt_width, &input, cursor_pos);
-                        render_suggestions_inline(
-                            &input,
-                            selected_index,
-                            &mut prev_suggestions_printed,
-                            prompt_width,
-                            cursor_pos,
-                            &app_config,
-                        )?;
-                    }
-                    _ => {}
-                }
+                    found
+                })
+                .await
+        };
+        let input = match input {
+            Ok(Input::Text(text)) => text,
+            Ok(Input::Exit) | Err(_) => {
+                generate_and_save_reflection(&mut engine).await;
+                exit_gracefully(&engine, start_time);
             }
-        }
-
-        print!("\x1b[?2004l");
-        let _ = io::stdout().flush();
-
-        let trimmed = input.trim();
-        if !trimmed.is_empty() {
-            if input_history.last().map(|s| s.as_str()) != Some(trimmed) {
-                input_history.push(trimmed.to_string());
-            }
+        };
+        let trimmed = input.as_str();
+        // A path such as /home/me/x is not a command.
+        let is_command = trimmed.starts_with('/')
+            && !trimmed[1..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .contains('/');
+        let is_swarm = trimmed.starts_with("/swarm ");
+        if is_command && !is_swarm {
+            println!("{prompt}{trimmed}");
         }
 
         match trimmed {
@@ -1218,9 +772,12 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                 let memory_dir = data_dir.clone().join("memory");
                 tokio::spawn(async move {
                     let model = build_model(&config);
-                    if let Ok(memory_engine) = memory::HelixMemoryEngine::new(&memory_dir) {
-                        generate_and_save_reflection_bg(model, memory_engine, msgs, session_id)
+                    let mut memory = memory::HelixMemoryEngine::new(&memory_dir).ok();
+                    let saved =
+                        save_session_summary(model.as_ref(), memory.as_mut(), &msgs, &session_id)
                             .await;
+                    if let Err(e) = saved {
+                        tracing::warn!("Could not save a session summary: {e:#}");
                     }
                 });
                 engine.global_messages.clear();
@@ -1231,7 +788,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                 if let Some(user_idx) = engine
                     .global_messages
                     .iter()
-                    .rposition(|m| m["role"].as_str() == Some("user"))
+                    .rposition(|m| context::user_input(m).is_some())
                 {
                     engine.global_messages.truncate(user_idx);
                 }
@@ -1258,6 +815,41 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                     _ => "✔ Last turn removed from active history.",
                 };
                 println!("{}", style(msg).green());
+                continue;
+            }
+            "/undo" => {
+                undo_last_turn(&mut engine);
+                continue;
+            }
+            "/verify" => {
+                println!("  {}", "Running the project's tests...".dimmed());
+                match engine.verify_now().await {
+                    Ok(result) if result.passed => {
+                        println!("  {} {}", "✔ passed:".green(), result.command);
+                    }
+                    Ok(result) => {
+                        println!("  {} {}\n", "✘ failed:".red(), result.command);
+                        println!("{}\n", result.output);
+                        println!("  {}", "Ask Helix to fix this to continue.".dimmed());
+                    }
+                    Err(e) => println!("  {}", format!("{e:#}").yellow()),
+                }
+                continue;
+            }
+            "/swarm" => {
+                println!("  Usage: /swarm <goal>   splits a large task among parallel agents");
+                continue;
+            }
+            "/permissions" => {
+                print_permissions();
+                continue;
+            }
+            "/permissions clear" => {
+                policy::clear_session_grants();
+                println!(
+                    "{}",
+                    style("✔ Approvals given this session were dropped.").green()
+                );
                 continue;
             }
             "/status" => {
@@ -1392,9 +984,17 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                         style(summary.total_healer_retries).color256(117)
                     );
                     let success_rate = (1.0 - summary.error_rate) * 100.0;
+                    let usage = summary.total_usage;
+                    println!(
+                        "  {:20}: {} in ({} cached), {} out",
+                        style("Tokens Used").color256(244),
+                        style(usage.input).color256(117),
+                        usage.cached,
+                        style(usage.output).color256(117)
+                    );
                     println!(
                         "  {:20}: {:.1}%",
-                        style("Healer Success Rate").color256(244),
+                        style("Turn Success Rate").color256(244),
                         style(success_rate).color256(150)
                     );
                 }
@@ -1519,10 +1119,15 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                 Ok(new_config) => {
                     app_config = new_config.clone();
                     sandbox.set_mode(app_config.sandbox_mode);
-                    let new_system = build_system_prompt(base_system, &skill_reg);
+                    policy::set_config_rules(app_config.permissions.clone());
+                    system_prompt = prompt::build(
+                        prompt::Surface::Terminal,
+                        app_config.sandbox_mode,
+                        &workspace,
+                    );
                     let new_context = build_context(
                         &new_config,
-                        &new_system,
+                        &system_prompt,
                         &engine.tools.descriptors(),
                         &lookup_client,
                     )
@@ -1921,12 +1526,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                                 );
                                 if !engine.global_messages.is_empty() {
                                     println!();
-                                    for msg in &engine.global_messages {
-                                        let role = msg["role"].as_str().unwrap_or("user");
-                                        let content = msg["content"].as_str().unwrap_or("");
-                                        print_message(role, content);
-                                        println!();
-                                    }
+                                    print_history(&engine.global_messages);
                                 }
                             }
                             Err(e) => println!("{}", style(format!("✘ {}", e)).red()),
@@ -2088,6 +1688,187 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             continue;
         }
 
+        // ── /ontology [subcommand] ────────────────────────────
+        if trimmed == "/ontology" || trimmed.starts_with("/ontology ") {
+            let arg = trimmed.strip_prefix("/ontology").unwrap_or("").trim();
+            let ws = std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "global".to_string());
+            let Some(ref mem) = engine.memory else {
+                println!(
+                    "\n  {}\n",
+                    style("✘ Local memory/ontology store is not active.").red()
+                );
+                continue;
+            };
+            let mut parts = arg.splitn(2, ' ');
+            let sub = parts.next().unwrap_or("").trim().to_lowercase();
+            let rest = parts.next().unwrap_or("").trim();
+
+            match sub.as_str() {
+                "" | "list" => {
+                    let s = crate::memory::ontology::stats(&mem.db);
+                    println!(
+                        "\n  {} ({} entities, {} pinned, {} active relations)\n  {}",
+                        style("LOCAL USER & WORKSPACE ONTOLOGY").bold().cyan(),
+                        s.entities,
+                        s.pinned_entities,
+                        s.active_relations,
+                        style("─".repeat(58)).color256(240)
+                    );
+                    let entities = crate::memory::ontology::list_entities(&mem.db, Some(&ws))
+                        .unwrap_or_default();
+                    if entities.is_empty() {
+                        println!("  {}", style("No ontology entries yet.").dimmed());
+                    } else {
+                        for e in entities {
+                            let pin = if e.pinned { " [PINNED]" } else { "" };
+                            println!(
+                                "  • [{}]{} {} — {} ({}%, {})",
+                                style(&e.kind).cyan(),
+                                style(pin).yellow().bold(),
+                                style(&e.name).white().bold(),
+                                e.summary,
+                                e.confidence_pct,
+                                e.source_type
+                            );
+                        }
+                    }
+                    let rels =
+                        crate::memory::ontology::list_relations(&mem.db, false).unwrap_or_default();
+                    if !rels.is_empty() {
+                        println!("\n  {}", style("Active Relations:").bold().white());
+                        for r in rels {
+                            println!(
+                                "  • {} —[{}]→ {}",
+                                style(&r.src_name).white(),
+                                style(&r.relation).cyan(),
+                                style(&r.dst_name).white()
+                            );
+                        }
+                    }
+                    println!("\n  {}", style("Usage:").dimmed());
+                    println!("    /ontology add <kind> <name> <summary>");
+                    println!("    /ontology link <src> <relation> <dst>");
+                    println!("    /ontology pin <name> | unpin <name> | forget <name> | clear\n");
+                }
+                "add" => {
+                    let add_parts: Vec<&str> = rest.splitn(3, ' ').collect();
+                    if add_parts.len() < 3 {
+                        println!(
+                            "\n  {}\n",
+                            style("✘ Usage: /ontology add <kind> <name> <summary>").red()
+                        );
+                    } else {
+                        match crate::memory::ontology::upsert_entity(
+                            &mem.db,
+                            add_parts[0],
+                            add_parts[1],
+                            add_parts[2],
+                            &ws,
+                            100,
+                            "explicit",
+                            false,
+                        ) {
+                            Ok(_) => println!(
+                                "\n  {} Saved ontology entity '{}' ({}).\n",
+                                style("✔").green().bold(),
+                                add_parts[1],
+                                add_parts[0]
+                            ),
+                            Err(e) => println!("\n  {}\n", style(format!("✘ {}", e)).red()),
+                        }
+                    }
+                }
+                "link" => {
+                    let link_parts: Vec<&str> = rest.splitn(3, ' ').collect();
+                    if link_parts.len() < 3 {
+                        println!(
+                            "\n  {}\n",
+                            style("✘ Usage: /ontology link <src> <relation> <dst>").red()
+                        );
+                    } else {
+                        match crate::memory::ontology::add_relation(
+                            &mem.db,
+                            link_parts[0],
+                            link_parts[1],
+                            link_parts[2],
+                            &ws,
+                            Some("User-defined via /ontology link"),
+                            Some(&engine.session.id),
+                            true,
+                        ) {
+                            Ok(_) => println!(
+                                "\n  {} Linked {} —[{}]→ {}.\n",
+                                style("✔").green().bold(),
+                                link_parts[0],
+                                link_parts[1],
+                                link_parts[2]
+                            ),
+                            Err(e) => println!("\n  {}\n", style(format!("✘ {}", e)).red()),
+                        }
+                    }
+                }
+                "pin" | "unpin" => {
+                    let pinned = sub == "pin";
+                    if rest.is_empty() {
+                        println!(
+                            "\n  {}\n",
+                            style(format!("✘ Usage: /ontology {} <name>", sub)).red()
+                        );
+                    } else if crate::memory::ontology::set_pinned(&mem.db, rest, pinned)
+                        .unwrap_or(false)
+                    {
+                        println!(
+                            "\n  {} Entity '{}' {}.\n",
+                            style("✔").green().bold(),
+                            rest,
+                            if pinned { "pinned" } else { "unpinned" }
+                        );
+                    } else {
+                        println!(
+                            "\n  {}\n",
+                            style(format!("✘ Entity '{}' not found.", rest)).red()
+                        );
+                    }
+                }
+                "forget" => {
+                    if rest.is_empty() {
+                        println!("\n  {}\n", style("✘ Usage: /ontology forget <name>").red());
+                    } else if crate::memory::ontology::forget_entity(&mem.db, rest).unwrap_or(false)
+                    {
+                        println!(
+                            "\n  {} Forgot ontology entity '{}'.\n",
+                            style("✔").green().bold(),
+                            rest
+                        );
+                    } else {
+                        println!(
+                            "\n  {}\n",
+                            style(format!("✘ Entity '{}' not found.", rest)).red()
+                        );
+                    }
+                }
+                "clear" => {
+                    if let Err(e) = crate::memory::ontology::clear_all(&mem.db) {
+                        println!("\n  {}\n", style(format!("✘ {}", e)).red());
+                    } else {
+                        println!(
+                            "\n  {} Cleared all ontology entities and relations.\n",
+                            style("✔").green().bold()
+                        );
+                    }
+                }
+                _ => {
+                    println!(
+                        "\n  {}\n",
+                        style("✘ Unknown subcommand. Usage: /ontology [list|add|link|pin|unpin|forget|clear]").red()
+                    );
+                }
+            }
+            continue;
+        }
+
         // ── /mcp ──────────────────────────────────────────────
         if trimmed == "/mcp" || trimmed.starts_with("/mcp ") {
             println!(
@@ -2137,7 +1918,7 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             continue;
         }
 
-        if trimmed.starts_with('/') {
+        if is_command && !is_swarm {
             let matches = get_matching_commands_inline(trimmed, &app_config);
             if trimmed != "/" {
                 println!(
@@ -2165,6 +1946,11 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             continue;
         }
 
+        let request = match trimmed.strip_prefix("/swarm ") {
+            Some(goal) => format!("{}{}", goal.trim(), crate::tools::swarm::REQUEST),
+            None => trimmed.to_string(),
+        };
+
         // ── Normal turn with streaming output ─────────────────
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -2174,10 +1960,6 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
         let user_border = |s: &str| s.blue().to_string();
         let user_header = |s: &str| s.blue().bold().to_string();
         let user_pipe = "│".blue().to_string();
-
-        // Clear the user's raw input line (move cursor up 1 line, reset to column 0, and clear it)
-        print!("\x1B[1A\r\x1B[K");
-        io::stdout().flush().ok();
 
         // Print boxed user input
         let title = "You";
@@ -2200,6 +1982,23 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             user_border(&format!("╰{}╯", "─".repeat(content_width + 4)))
         );
 
+        let (steering, listener) = Steering::start();
+        let typed = steering.clone();
+        engine.inbox = Some(Box::new(move || {
+            let messages = typed.take_queued();
+            (!messages.is_empty()).then(|| {
+                format!(
+                    "The user sent this while you were working. Take it into account and continue:\n{}",
+                    messages.join("\n\n")
+                )
+            })
+        }));
+        let typed = steering.clone();
+        let show_sent = |text: &str| {
+            let text = text.replace('\n', " ");
+            format!("  {} {}", "› You:".blue().bold(), text)
+        };
+
         // Spawn printer task — handles streaming tokens and interactive spinner
         let printer = tokio::spawn(async move {
             // Assistant Response — warm amber/gold scheme (visually distinct from user box)
@@ -2218,6 +2017,10 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             let mut thinking_started = false;
 
             loop {
+                // A prompt owns the terminal; messages wait in the channel.
+                while crate::tools::scope::is_prompting() {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
                 tokio::select! {
                     token_opt = rx.recv() => {
                         match token_opt {
@@ -2255,6 +2058,9 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                                     }
                                 } else if token.starts_with("\x1b[T") {
                                     let msg = token.strip_prefix("\x1b[T").unwrap_or("").to_string();
+                                    while crate::tools::scope::is_prompting() {
+                                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                                    }
                                     if !stream_tracker.started {
                                         print!("\r\x1B[K");
                                         println!("{}", msg);
@@ -2282,9 +2088,36 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                         }
                     }
                     _ = interval.tick() => {
-                        if show_spinner {
+                        if !stream_tracker.started && !crate::tools::scope::is_prompting() {
+                            for text in typed.take_unshown() {
+                                print!("\r\x1B[K");
+                                println!("{}", show_sent(&text));
+                            }
+                        }
+                        let draft = typed.draft();
+                        if !draft.is_empty() && show_spinner && !crate::tools::scope::is_prompting() {
+                            // The end of the text matters most.
+                            let hint = "  Enter: send · Esc: clear";
+                            let room = (console::Term::stdout().size().1 as usize)
+                                .saturating_sub(6 + hint.len())
+                                .max(10);
+                            let line = draft.replace('\n', " ");
+                            let mut start = line.len();
+                            let mut width = 0;
+                            for (i, c) in line.char_indices().rev() {
+                                width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                                if width > room {
+                                    break;
+                                }
+                                start = i;
+                            }
+                            print!("\r  {} {}{}\x1B[K", "›".blue().bold(), &line[start..], hint.dimmed());
+                            io::stdout().flush().ok();
+                        } else if show_spinner && !crate::tools::scope::is_prompting() {
                             let frame = spinner_frames[frame_idx % spinner_frames.len()];
-                            print!("\r  {} {} \x1B[K", spinner_style_fn(frame), thinking_style_fn(&spinner_suffix));
+                            let room = console::Term::stdout().size().1.saturating_sub(8) as usize;
+                            let status = console::truncate_str(&spinner_suffix, room, "…");
+                            print!("\r  {} {} \x1B[K", spinner_style_fn(frame), thinking_style_fn(&status));
                             io::stdout().flush().ok();
                             frame_idx += 1;
                         }
@@ -2344,6 +2177,8 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
                 std::io::stdout().flush().ok();
             }
 
+            telemetry_messages.extend(typed.take_unshown().iter().map(|text| show_sent(text)));
+
             // Print telemetry footnotes
             for msg in telemetry_messages {
                 println!("{}", msg);
@@ -2351,72 +2186,79 @@ pub async fn run_repl(mut app_config: config::AppConfig, resume_id: Option<Strin
             io::stdout().flush().ok();
         });
 
-        let actual_mode = if app_config.sandbox_mode == sandbox::SandboxMode::Worktree {
-            if sandbox::requires_worktree(trimmed) {
-                sandbox::SandboxMode::Worktree
-            } else {
-                sandbox::SandboxMode::Local
-            }
-        } else {
-            app_config.sandbox_mode
-        };
-        sandbox.set_mode(actual_mode);
+        editor.refresh_files();
+        sandbox.set_mode(app_config.sandbox_mode);
 
-        tokio::select! {
-            res = engine.run_turn(&system_prompt, trimmed, Some(tx)) => {
+        let turn_started = std::time::Instant::now();
+        let succeeded = tokio::select! {
+            res = engine.run_turn(&system_prompt, &request, Some(tx)) => {
                 printer.await.ok(); // wait for printer task to finish rendering
                 match res {
-                    Ok(final_text) => {
-                        if final_text.is_empty() {
-                            println!("  {} {}", user_pipe, "(empty response)".dimmed());
-                        }
-                        let _ = sandbox.finish_turn(true).await;
+                    Err(ref e) if e.to_string().starts_with("The user denied") => {
+                        println!("\n  {}", "Stopped. Nothing further was done.".yellow());
                     }
-                    Err(e) => {
-                        println!("\n{}", format!("✘ Error: {}", e).red());
-                        let _ = sandbox.finish_turn(false).await;
-                    }
+                    Err(ref e) => println!("\n  {}", format!("✘ {e:#}").red()),
+                    Ok(_) => {}
                 }
+                res.is_ok()
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = async {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = steering.stopped() => {}
+                }
+            } => {
                 printer.abort();
-                println!("\n{}", "[⛔ Request cancelled]".red().bold());
-                let _ = sandbox.finish_turn(false).await;
+                println!("\n{}", "  Stopped by you.".red().bold());
+                false
+            }
+        };
+        drop(listener);
+        engine.inbox = None;
+        let (unread, draft) = steering.leftovers();
+        if succeeded {
+            waiting.extend(unread);
+            editor.draft = draft;
+        } else {
+            // Do not start something new after the user stopped or an error; let them decide.
+            let parts = unread.into_iter().chain([draft]);
+            editor.draft = parts
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        match sandbox.finish_turn(succeeded).await {
+            Ok(Some(message)) => println!("  {}", message.dimmed()),
+            Ok(None) => {}
+            Err(e) => println!("  {}", format!("✘ {e:#}").red()),
+        }
+        if let Some(checkpoints) = engine.checkpoints.as_mut() {
+            match checkpoints.finish() {
+                Ok(changed) if !changed.is_empty() => println!(
+                    "  {} {}",
+                    style("Changed:").dimmed(),
+                    format!("{} file(s) (/undo to restore)", changed.len()).dimmed()
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("Could not record the turn for /undo: {e}"),
             }
         }
 
-        // Print live context utilization bar
-        let msg_tokens: usize = engine
-            .global_messages
-            .iter()
-            .map(context::TokenEstimator::estimate_message)
-            .sum();
-        let budget = &engine.context.budget;
-        let total_used = msg_tokens + budget.system_prompt_tokens + budget.tool_descriptor_tokens;
-        let pct = (total_used as f64 / budget.model_window as f64) * 100.0;
-
-        let width = 25;
-        let filled = ((pct / 100.0) * width as f64).round() as usize;
-        let filled = filled.min(width);
-        let empty = width - filled;
-
-        let bar_color = if pct > 85.0 {
-            style("█".repeat(filled)).red()
-        } else if pct > 70.0 {
-            style("█".repeat(filled)).yellow()
-        } else {
-            style("█".repeat(filled)).color256(150)
-        };
-        let bar = format!("{}{}", bar_color, style("░".repeat(empty)).color256(239));
-
-        println!(
-            "  {} [{}] {}/{} tokens ({:.1}% used)\n",
-            style("Context:").dimmed(),
-            bar,
-            total_used,
-            budget.model_window,
-            pct
-        );
+        // One line of statistics
+        let usage = engine.last_turn.usage;
+        let mut facts = Vec::new();
+        if usage.input + usage.output > 0 {
+            let cached = match usage.cached {
+                0 => String::new(),
+                n => format!(" ({n} cached)"),
+            };
+            facts.push(format!(
+                "{} tokens in{cached}, {} out",
+                usage.input, usage.output
+            ));
+        }
+        facts.push(format!("{}s", turn_started.elapsed().as_secs()));
+        println!("  {}", facts.join(" · ").dimmed());
 
         // Flush metrics to disk after every turn so /evolve can see them immediately
         if let Some(m) = &engine.metrics
@@ -2501,7 +2343,7 @@ fn exit_gracefully(engine: &engine::Engine, start_time: chrono::DateTime<Local>)
         user_turns = engine
             .global_messages
             .iter()
-            .filter(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .filter(|msg| context::user_input(msg).is_some())
             .count();
     }
 
@@ -2746,147 +2588,158 @@ impl StreamTracker {
     }
 }
 
-async fn generate_and_save_reflection(engine: &mut engine::Engine) {
-    if engine.global_messages.is_empty() {
-        return;
-    }
-
-    let user_msg_count = engine
-        .global_messages
-        .iter()
-        .filter(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .count();
-    if user_msg_count == 0 {
-        return;
-    }
-
-    println!("\n🧠 [Memory] Generating session reflection summary...");
-    let post_mortem_prompt = "You are a professional software engineer summarizing a pair programming session. \
-        Generate a high-signal markdown document summarizing this coding session. \
-        Be extremely concise and professional, strictly limiting the summary to under 300 words. \
-        Avoid any introductory or closing chatter. \
-        Use the following format:\n\
-        # Session Summary: [Brief Title]\n\
-        - **Core Goal**: [One sentence describing the objective]\n\
-        - **Successful Implementations**: [Bullet list of verified changes, tools, or commands that worked successfully]\n\
-        - **Errors & Blockers Resolved**: [Bullet list of issues encountered and how they were solved]\n\
-        - **Key Context Patterns**: [Bullet list of architectural or path conventions discovered]";
-
-    let mut reflection_messages = engine.global_messages.clone();
-    reflection_messages.push(serde_json::json!({
-        "role": "user",
-        "content": "The session has ended. Please generate the structured session reflection summary now based on the programming session history."
-    }));
-
-    match engine
-        .model
-        .call(post_mortem_prompt, &reflection_messages, vec![], None)
-        .await
-    {
-        Ok(model_response) => {
-            if let crate::model::ModelResponse::EndTurn(summary_text) = model_response {
-                let summary_trimmed = summary_text.trim();
-                if !summary_trimmed.is_empty() && config::get_state_dir().is_ok() {
-                    let state_dir = config::get_state_dir().unwrap();
-                    let memory_sessions_dir = state_dir.join("memory").join("sessions");
-                    if let Err(e) = std::fs::create_dir_all(&memory_sessions_dir) {
-                        eprintln!("⚠️  Failed to create memory directory: {}", e);
-                        return;
-                    }
-                    let summary_path =
-                        memory_sessions_dir.join(format!("{}.md", engine.session.id));
-                    if let Err(e) = std::fs::write(&summary_path, &summary_text) {
-                        eprintln!("⚠️  Failed to write reflection summary: {}", e);
-                    } else {
-                        println!(
-                            "✔ [Memory] Reflection summary saved to: {}",
-                            summary_path.display()
-                        );
-                        if let Some(ref mut memory_engine) = engine.memory {
-                            if let Err(e) = memory_engine.insert(&summary_text, None, "global") {
-                                eprintln!("⚠️  Failed to index reflective memory: {}", e);
-                            } else {
-                                println!(
-                                    "✔ [Memory] Reflective summary indexed successfully in local semantic memory!"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("⚠️  [Memory] Failed to generate reflection: {}", e);
+/// Show a resumed conversation: what was said, without tool traffic.
+fn print_history(messages: &[serde_json::Value]) {
+    for msg in messages {
+        let shown = match msg["role"].as_str() {
+            Some("user") => context::user_input(msg).map(|text| ("user", text)),
+            Some("assistant") => msg["content"].as_str().map(|text| ("assistant", text)),
+            _ => None,
+        };
+        if let Some((role, text)) = shown
+            && !text.trim().is_empty()
+        {
+            print_message(role, text);
+            println!();
         }
     }
 }
 
-async fn generate_and_save_reflection_bg(
-    model: Box<dyn crate::model::ModelAdapter>,
-    mut memory_engine: memory::HelixMemoryEngine,
-    global_messages: Vec<serde_json::Value>,
-    session_id: String,
-) {
-    if global_messages.is_empty() {
+fn undo_last_turn(engine: &mut engine::Engine) {
+    let Some(checkpoints) = engine.checkpoints.as_mut() else {
+        println!("{}", style("✘ /undo needs a git repository.").red());
         return;
-    }
-
-    let user_msg_count = global_messages
-        .iter()
-        .filter(|msg| msg.get("role").and_then(|r| r.as_str()) == Some("user"))
-        .count();
-    if user_msg_count == 0 {
-        return;
-    }
-
-    let post_mortem_prompt = "You are a professional software engineer summarizing a pair programming session. \
-        Generate a high-signal markdown document summarizing this coding session. \
-        Be extremely concise and professional, strictly limiting the summary to under 300 words. \
-        Avoid any introductory or closing chatter. \
-        Use the following format:\n\
-        # Session Summary: [Brief Title]\n\
-        - **Core Goal**: [One sentence describing the objective]\n\
-        - **Successful Implementations**: [Bullet list of verified changes, tools, or commands that worked successfully]\n\
-        - **Errors & Blockers Resolved**: [Bullet list of issues encountered and how they were solved]\n\
-        - **Key Context Patterns**: [Bullet list of architectural or path conventions discovered]";
-
-    let mut reflection_messages = global_messages.clone();
-    reflection_messages.push(serde_json::json!({
-        "role": "user",
-        "content": "The session has ended. Please generate the structured session reflection summary now based on the programming session history."
-    }));
-
-    match model
-        .call(post_mortem_prompt, &reflection_messages, vec![], None)
-        .await
-    {
-        Ok(model_response) => {
-            if let crate::model::ModelResponse::EndTurn(summary_text) = model_response {
-                let summary_trimmed = summary_text.trim();
-                if !summary_trimmed.is_empty() && config::get_state_dir().is_ok() {
-                    let state_dir = config::get_state_dir().unwrap();
-                    let memory_sessions_dir = state_dir.join("memory").join("sessions");
-                    if let Err(e) = std::fs::create_dir_all(&memory_sessions_dir) {
-                        eprintln!("⚠️  Failed to create memory directory in background: {}", e);
-                        return;
-                    }
-                    let summary_path = memory_sessions_dir.join(format!("{}.md", session_id));
-                    if let Err(e) = std::fs::write(&summary_path, &summary_text) {
-                        eprintln!(
-                            "⚠️  Failed to write reflection summary in background: {}",
-                            e
-                        );
-                    } else if let Err(e) = memory_engine.insert(&summary_text, None, "global") {
-                        eprintln!("⚠️  Failed to index reflective memory in background: {}", e);
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "⚠️  [Memory] Failed to generate reflection in background: {}",
-                e
+    };
+    match checkpoints.undo() {
+        Ok(None) => println!("{}", style("Nothing to undo in this session.").yellow()),
+        Ok(Some(report)) => {
+            println!(
+                "{}",
+                style(format!(
+                    "✔ Restored {} file(s) changed by: {}",
+                    report.restored.len(),
+                    report.label
+                ))
+                .green()
             );
+            for path in &report.restored {
+                println!("    {path}");
+            }
+            for path in &report.skipped {
+                println!(
+                    "    {}",
+                    style(format!("{path} (left alone: it changed again since)")).yellow()
+                );
+            }
+            // Otherwise the model would go on believing its edits are in place.
+            engine.global_messages.push(serde_json::json!({
+                "role": "user",
+                "_note": true,
+                "content": format!(
+                    "[Note] The user undid your last changes to: {}. Read these files again before editing them.",
+                    report.restored.join(", ")
+                ),
+            }));
         }
+        Err(e) => println!("{}", style(format!("✘ Undo failed: {e:#}")).red()),
+    }
+}
+
+fn print_permissions() {
+    let rules = policy::config_rules();
+    let grants = policy::session_grants();
+    println!("\n  {}", style("PERMISSIONS").bold().cyan());
+    println!("  {}", style("─".repeat(50)).color256(240));
+    for (title, list) in [
+        ("Always denied (config.toml)", &rules.deny),
+        ("Always allowed (config.toml)", &rules.allow),
+        ("Allowed for this session", &grants),
+    ] {
+        println!("  {}", style(title).bold());
+        if list.is_empty() {
+            println!("    {}", style("none").dim());
+        }
+        for rule in list {
+            println!("    {rule}");
+        }
+    }
+    println!(
+        "\n  Everything else that changes something asks first{}.\n",
+        if crate::cli::helpers::is_autonomous() {
+            ", but autonomous mode is ON, so nothing asks"
+        } else {
+            ""
+        }
+    );
+}
+
+const SESSION_SUMMARY_PROMPT: &str = "You are a professional software engineer summarizing a pair programming session. \
+    Generate a high-signal markdown document summarizing this coding session. \
+    Be extremely concise and professional, strictly limiting the summary to under 300 words. \
+    Avoid any introductory or closing chatter. Report only what the transcript shows. \
+    Use the following format:\n\
+    # Session Summary: [Brief Title]\n\
+    - **Core Goal**: [One sentence describing the objective]\n\
+    - **Successful Implementations**: [Bullet list of verified changes, tools, or commands that worked successfully]\n\
+    - **Errors & Blockers Resolved**: [Bullet list of issues encountered and how they were solved]\n\
+    - **Key Context Patterns**: [Bullet list of architectural or path conventions discovered]";
+
+/// Summarize a session, save the summary and index it for the current workspace. Returns where
+/// it was saved, or `None` if there was nothing to summarize.
+async fn save_session_summary(
+    model: &dyn crate::model::ModelAdapter,
+    memory_engine: Option<&mut memory::HelixMemoryEngine>,
+    messages: &[serde_json::Value],
+    session_id: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    if !messages.iter().any(|m| context::user_input(m).is_some()) {
+        return Ok(None);
+    }
+    let request = serde_json::json!({
+        "role": "user",
+        "content": format!(
+            "Summarize this session.\n\n<transcript>\n{}\n</transcript>",
+            context::transcript(messages, 1_500, 30_000)
+        ),
+    });
+    let response = model
+        .call(SESSION_SUMMARY_PROMPT, &[request], vec![], None)
+        .await?;
+    let crate::model::ModelResponse::EndTurn(summary) = response else {
+        return Ok(None);
+    };
+    if summary.trim().is_empty() {
+        return Ok(None);
+    }
+    let summary = persistence::redact_secrets(&summary);
+
+    let dir = config::get_state_dir()?.join("memory").join("sessions");
+    config::create_private_dir(&dir)?;
+    let path = dir.join(format!("{session_id}.md"));
+    config::write_private(&path, summary.as_bytes())?;
+    if let Some(memory_engine) = memory_engine {
+        // Scoped to this workspace: details of one project must not surface in another.
+        let workspace = std::env::current_dir()?;
+        memory_engine.insert(&summary, None, &workspace.to_string_lossy())?;
+    }
+    Ok(Some(path))
+}
+
+async fn generate_and_save_reflection(engine: &mut engine::Engine) {
+    if engine.global_messages.is_empty() {
+        return;
+    }
+    println!("\n🧠 [Memory] Generating session reflection summary...");
+    let saved = save_session_summary(
+        engine.model.as_ref(),
+        engine.memory.as_mut(),
+        &engine.global_messages,
+        &engine.session.id,
+    )
+    .await;
+    match saved {
+        Ok(Some(path)) => println!("✔ [Memory] Session summary saved to {}", path.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("⚠️  [Memory] Could not save a session summary: {e:#}"),
     }
 }

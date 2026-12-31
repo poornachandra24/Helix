@@ -3,7 +3,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::process::Command;
+
+use super::confine;
+use super::worktree::{self, MergeReport, Worktree};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -21,11 +26,32 @@ pub struct CommandResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// The command was killed because it ran too long; output is partial.
+    pub timed_out: bool,
+}
+
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Explicit opt-in (`--allow-outside-workspace`) letting file tools leave the workspace in local
+/// mode, e.g. in a disposable benchmark container. Never applies to the Docker or Wasm sandbox,
+/// and is unrelated to skipping approval prompts.
+static ALLOW_OUTSIDE_WORKSPACE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_outside_workspace(allow: bool) {
+    ALLOW_OUTSIDE_WORKSPACE.store(allow, Ordering::SeqCst);
+}
+
+pub fn allows_outside_workspace() -> bool {
+    ALLOW_OUTSIDE_WORKSPACE.load(Ordering::SeqCst)
 }
 
 #[async_trait]
 pub trait SandboxBackend: Send + Sync {
-    async fn execute_command(&self, cmd: &str) -> Result<CommandResult>;
+    async fn execute_with_timeout(&self, cmd: &str, timeout: Duration) -> Result<CommandResult>;
+    async fn execute_command(&self, cmd: &str) -> Result<CommandResult> {
+        self.execute_with_timeout(cmd, DEFAULT_COMMAND_TIMEOUT)
+            .await
+    }
     async fn read_file(&self, path: &str) -> Result<String>;
     async fn read_bytes(&self, path: &str) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &str, content: &str) -> Result<()>;
@@ -38,44 +64,53 @@ pub trait SandboxBackend: Send + Sync {
 
 pub struct LocalSandbox {
     pub base_dir: PathBuf,
+    /// Extra environment for commands.
+    env: Vec<(&'static str, PathBuf)>,
 }
 
 impl LocalSandbox {
     pub fn new(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            env: Vec::new(),
+        }
+    }
+
+    fn resolve(&self, path: &str) -> Result<PathBuf> {
+        if ALLOW_OUTSIDE_WORKSPACE.load(Ordering::SeqCst) {
+            return Ok(self.base_dir.join(path));
+        }
+        resolve_and_validate_path(&self.base_dir, path)
     }
 }
 
 #[async_trait]
 impl SandboxBackend for LocalSandbox {
-    async fn execute_command(&self, cmd: &str) -> Result<CommandResult> {
-        let output = if cfg!(target_os = "windows") {
-            Command::new("cmd")
-                .arg("/c")
-                .arg(cmd)
-                .current_dir(&self.base_dir)
-                .output()
-                .await?
+    async fn execute_with_timeout(&self, cmd: &str, timeout: Duration) -> Result<CommandResult> {
+        let (shell, flag) = if cfg!(target_os = "windows") {
+            ("cmd", "/c")
         } else {
-            Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .current_dir(&self.base_dir)
-                .output()
-                .await?
+            ("sh", "-c")
         };
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        Ok(CommandResult {
-            exit_code,
-            stdout,
-            stderr,
-        })
+        let mut command = Command::new(shell);
+        command.arg(flag).arg(cmd).current_dir(&self.base_dir);
+        // Python trusts a bytecode file if the source has the same size and second of change, which
+        // edits by an agent can easily have.
+        command.env("PYTHONDONTWRITEBYTECODE", "1");
+        command.envs(self.env.iter().map(|(key, value)| (key, value)));
+        let bounds = super::process::Bounds {
+            dir: self.base_dir.clone(),
+            extra: self.env.iter().map(|(_, dir)| dir.clone()).collect(),
+        };
+        let mut result = super::process::run(command, timeout, Some(bounds)).await?;
+        if result.exit_code != 0 && confine::is_active() && confine::looks_blocked(&result.stderr) {
+            result.stderr = format!("{}\n{}\n", result.stderr.trim_end(), confine::HINT);
+        }
+        Ok(result)
     }
 
     async fn read_file(&self, path: &str) -> Result<String> {
-        let real_path = resolve_and_validate_path(&self.base_dir, path)?;
+        let real_path = self.resolve(path)?;
         let content = tokio::fs::read_to_string(&real_path)
             .await
             .map_err(|e| anyhow::anyhow!("Cannot read file '{}': {}", path, e))?;
@@ -83,7 +118,7 @@ impl SandboxBackend for LocalSandbox {
     }
 
     async fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let real_path = resolve_and_validate_path(&self.base_dir, path)?;
+        let real_path = self.resolve(path)?;
         let bytes = tokio::fs::read(&real_path)
             .await
             .map_err(|e| anyhow::anyhow!("Cannot read binary file '{}': {}", path, e))?;
@@ -91,7 +126,7 @@ impl SandboxBackend for LocalSandbox {
     }
 
     async fn write_file(&self, path: &str, content: &str) -> Result<()> {
-        let real_path = resolve_and_validate_path(&self.base_dir, path)?;
+        let real_path = self.resolve(path)?;
         if let Some(parent) = real_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -100,7 +135,7 @@ impl SandboxBackend for LocalSandbox {
     }
 
     async fn list_dir(&self, path: &str, max_depth: usize) -> Result<String> {
-        let real_path = resolve_and_validate_path(&self.base_dir, path)?;
+        let real_path = self.resolve(path)?;
         let mut out = String::new();
         list_dir_recursive(&real_path, 0, max_depth, &mut out)?;
         Ok(out)
@@ -108,8 +143,19 @@ impl SandboxBackend for LocalSandbox {
 }
 
 // ──────────────────────────────────────────────
-// Docker Container Sandbox (Stateful & Persistent)
+// Docker Container Sandbox (one container per Helix process)
 // ──────────────────────────────────────────────
+
+/// The `docker start` process that keeps this process's sandbox container alive.
+static CONTAINER: tokio::sync::Mutex<Option<std::process::Child>> =
+    tokio::sync::Mutex::const_new(None);
+
+fn container_is_running(name: &str) -> bool {
+    std::process::Command::new("docker")
+        .args(["inspect", "--format", "{{.State.Running}}", name])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
 
 pub struct DockerSandbox {
     container_workspace: String,
@@ -134,26 +180,13 @@ impl DockerSandbox {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
         let mut hasher = DefaultHasher::new();
         current_dir.hash(&mut hasher);
-        format!("helix-sandbox-{}", hasher.finish())
+        format!("helix-sandbox-{}-{}", hasher.finish(), std::process::id())
     }
 
     async fn ensure_container_running(&self, container_name: &str) -> Result<()> {
-        let inspect_output = std::process::Command::new("docker")
-            .arg("inspect")
-            .arg("--format")
-            .arg("{{.State.Running}}")
-            .arg(container_name)
-            .output();
-
-        let is_running = match inspect_output {
-            Ok(output) => {
-                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                s == "true"
-            }
-            Err(_) => false,
-        };
-
-        if !is_running {
+        // Held while starting, so parallel tool calls do not start the container twice.
+        let mut container = CONTAINER.lock().await;
+        if !container_is_running(container_name) {
             // Container not running or doesn't exist. Clean up just in case.
             let _ = std::process::Command::new("docker")
                 .arg("rm")
@@ -178,8 +211,8 @@ impl DockerSandbox {
 
             let mut start_cmd = std::process::Command::new("docker");
             start_cmd
-                .arg("run")
-                .arg("-d")
+                .arg("create")
+                .arg("-i")
                 .arg("--name")
                 .arg(container_name)
                 .arg("--rm")
@@ -192,45 +225,50 @@ impl DockerSandbox {
                 .arg("-v")
                 .arg(format!("{}:/workspace", current_dir_str));
 
-            if let Some(base_dirs) = directories::BaseDirs::new() {
-                let cargo_home = base_dirs.home_dir().join(".cargo");
-                let registry = cargo_home.join("registry");
-                let git = cargo_home.join("git");
-                if registry.exists() {
-                    start_cmd.arg("-v").arg(format!(
-                        "{}:/usr/local/cargo/registry",
-                        registry.to_string_lossy()
-                    ));
-                }
-                if git.exists() {
-                    start_cmd
-                        .arg("-v")
-                        .arg(format!("{}:/usr/local/cargo/git", git.to_string_lossy()));
-                }
-            }
-
             if !cfg!(target_os = "windows") {
                 start_cmd.arg("--user").arg(format!("{}:{}", uid, gid));
             }
 
-            start_cmd
-                .arg("rust:latest")
-                .arg("tail")
-                .arg("-f")
-                .arg("/dev/null");
+            // `cat` runs until its stdin closes. Helix holds the other end, so the container stops
+            // and is removed when Helix exits, even if Helix is killed.
+            start_cmd.arg("rust:latest").arg("cat");
 
             let output = start_cmd.output();
             match output {
                 Ok(out) if out.status.success() => {
-                    // Give container a moment to initialize
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let mut start = std::process::Command::new("docker");
+                    start
+                        .args(["start", "--attach", "--interactive"])
+                        .arg(container_name)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    // Its own process group, so Ctrl+C in the terminal does not reach it.
+                    #[cfg(unix)]
+                    std::os::unix::process::CommandExt::process_group(&mut start, 0);
+                    let mut child = start.spawn()?;
+                    let mut running = false;
+                    for _ in 0..100 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        running = container_is_running(container_name);
+                        if running || child.try_wait()?.is_some() {
+                            break;
+                        }
+                    }
+                    if !running {
+                        let _ = std::process::Command::new("docker")
+                            .args(["rm", "-f", container_name])
+                            .output();
+                        anyhow::bail!("The Docker sandbox container did not start");
+                    }
+                    *container = Some(child);
                 }
                 Ok(out) => {
                     let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    anyhow::bail!("Failed to start stateful Docker container: {}", err_msg);
+                    anyhow::bail!("Failed to create the Docker sandbox container: {}", err_msg);
                 }
                 Err(e) => {
-                    anyhow::bail!("Failed to execute docker run command: {}", e);
+                    anyhow::bail!("Failed to run docker: {}", e);
                 }
             }
         }
@@ -264,53 +302,39 @@ impl DockerSandbox {
 
 #[async_trait]
 impl SandboxBackend for DockerSandbox {
-    async fn execute_command(&self, cmd: &str) -> Result<CommandResult> {
+    async fn execute_with_timeout(&self, cmd: &str, timeout: Duration) -> Result<CommandResult> {
         let container_name = self.get_container_name();
         self.ensure_container_running(&container_name).await?;
 
+        // The command sits on its own line so a trailing comment or heredoc stays intact.
+        // Shell state lives in the container's /tmp, never in the user's workspace.
         // Construct wrapper to persist environment variables and directory state
         let wrapper = format!(
-            "if [ -f /workspace/.helix_sandbox_cwd ]; then cd \"$(cat /workspace/.helix_sandbox_cwd)\" || cd /workspace; else cd /workspace; fi; \
-             if [ -f /workspace/.helix_sandbox_env ]; then . /workspace/.helix_sandbox_env; fi; \
-             {}; \
-             status=$?; \
-             pwd > /workspace/.helix_sandbox_cwd; \
-             export -p > /workspace/.helix_sandbox_env; \
-             echo -n \"HELIX_DIR:\"; cat /workspace/.helix_sandbox_cwd; \
+            "if [ -f /tmp/.helix_cwd ]; then cd \"$(cat /tmp/.helix_cwd)\" || cd /workspace; else cd /workspace; fi\n\
+             if [ -f /tmp/.helix_env ]; then . /tmp/.helix_env; fi\n\
+             {}\n\
+             status=$?\n\
+             pwd > /tmp/.helix_cwd\n\
+             export -p > /tmp/.helix_env\n\
              exit $status",
             cmd
         );
 
+        // `timeout` runs inside the container because killing `docker exec` on the host would
+        // leave the command running there.
         let mut exec_cmd = Command::new("docker");
         exec_cmd
             .arg("exec")
             .arg(&container_name)
-            .arg("sh")
-            .arg("-c")
+            .args(["timeout", "-k", "5"])
+            .arg(timeout.as_secs().max(1).to_string())
+            .args(["sh", "-c"])
             .arg(&wrapper);
 
-        let output = exec_cmd.output().await?;
-        let exit_code = output.status.code().unwrap_or(-1);
-        let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        // Extract the HELIX_DIR line and clean up stdout
-        let mut stdout_clean = String::new();
-        for line in stdout_raw.lines() {
-            if !line.starts_with("HELIX_DIR:") {
-                stdout_clean.push_str(line);
-                stdout_clean.push('\n');
-            }
-        }
-        if !stdout_raw.ends_with('\n') && stdout_clean.ends_with('\n') {
-            stdout_clean.pop();
-        }
-
-        Ok(CommandResult {
-            exit_code,
-            stdout: stdout_clean,
-            stderr,
-        })
+        let mut result =
+            super::process::run(exec_cmd, timeout + Duration::from_secs(10), None).await?;
+        result.timed_out |= result.exit_code == 124;
+        Ok(result)
     }
 
     async fn read_file(&self, path: &str) -> Result<String> {
@@ -364,11 +388,11 @@ impl WasmSandbox {
     pub fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let jail_dir = current_dir.join("wasm_jail");
-        let _ = std::fs::create_dir_all(&jail_dir);
         Self { jail_dir }
     }
 
     fn translate_path(&self, path: &str) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.jail_dir)?;
         let path_str = path.replace('\\', "/");
         let path_to_validate = if path_str.starts_with('/') {
             path_str.trim_start_matches('/').to_string()
@@ -381,7 +405,8 @@ impl WasmSandbox {
 
 #[async_trait]
 impl SandboxBackend for WasmSandbox {
-    async fn execute_command(&self, cmd: &str) -> Result<CommandResult> {
+    async fn execute_with_timeout(&self, cmd: &str, _timeout: Duration) -> Result<CommandResult> {
+        // Bounded by fuel rather than wall-clock time.
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         if parts.is_empty() {
             anyhow::bail!("No WASM program specified");
@@ -476,6 +501,7 @@ impl SandboxBackend for WasmSandbox {
                     exit_code: 0,
                     stdout: stdout_str,
                     stderr: stderr_str,
+                    timed_out: false,
                 }),
                 Err(e) => {
                     let err_str = e.to_string();
@@ -488,6 +514,7 @@ impl SandboxBackend for WasmSandbox {
                         exit_code,
                         stdout: stdout_str,
                         stderr: format!("WASM Execution Error: {}\n{}", err_str, stderr_str),
+                        timed_out: false,
                     })
                 }
             }
@@ -528,95 +555,73 @@ impl SandboxBackend for WasmSandbox {
 // Shared Dynamic Sandbox Dispatcher
 // ──────────────────────────────────────────────
 
-pub fn requires_worktree(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    let keywords = &[
-        "fix",
-        "implement",
-        "add",
-        "modify",
-        "write",
-        "create",
-        "test",
-        "build",
-        "run",
-        "refactor",
-        "change",
-        "update",
-        "delete",
-        "remove",
-        "clean",
-        "compile",
-        "cargo",
-        "harness",
-        "patch",
-        "edit",
-        "setup",
-    ];
-    keywords.iter().any(|&kw| lower.contains(kw))
-}
-
-struct WorktreeGuard {
-    original_dir: PathBuf,
-    worktree_path: PathBuf,
-    branch_name: String,
-}
-
-impl Drop for WorktreeGuard {
-    fn drop(&mut self) {
-        let original_dir = self.original_dir.clone();
-        let worktree_path = self.worktree_path.clone();
-        let branch_name = self.branch_name.clone();
-
-        std::thread::spawn(move || {
-            // Remove worktree
-            let _ = std::process::Command::new("git")
-                .arg("worktree")
-                .arg("remove")
-                .arg("--force")
-                .arg(&worktree_path)
-                .current_dir(&original_dir)
-                .output();
-
-            // Delete temporary branch
-            let _ = std::process::Command::new("git")
-                .arg("branch")
-                .arg("-D")
-                .arg(&branch_name)
-                .current_dir(&original_dir)
-                .output();
-        });
-    }
-}
-
-struct WorktreeInfo {
-    path: PathBuf,
-    _guard: Arc<WorktreeGuard>,
-}
-
 #[derive(Clone)]
 pub struct SharedSandbox {
     mode: Arc<std::sync::RwLock<SandboxMode>>,
     original_dir: PathBuf,
-    worktree_state: Arc<tokio::sync::Mutex<Option<WorktreeInfo>>>,
+    worktree: Arc<tokio::sync::Mutex<Option<Worktree>>>,
+    /// Copies handed to subagents that have not finished yet.
+    forks: Arc<std::sync::Mutex<Vec<SharedSandbox>>>,
+    /// Held while files move between a worktree and the directory it was made from, so that no
+    /// copy starts from a half-merged state.
+    transfer: Arc<std::sync::Mutex<()>>,
+    /// Compiled dependencies that worktrees may share.
+    cargo_build_dir: Option<PathBuf>,
+}
+
+/// The cargo build directory of `dir`, if it is the root of a Rust workspace.
+fn cargo_build_dir(dir: &Path) -> Option<PathBuf> {
+    let configured = ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    (!configured && dir.join("Cargo.lock").is_file()).then(|| dir.join("target"))
 }
 
 impl SharedSandbox {
     pub fn new(mode: SandboxMode) -> Self {
         let original_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Self {
-            mode: Arc::new(std::sync::RwLock::new(mode)),
-            original_dir,
-            worktree_state: Arc::new(tokio::sync::Mutex::new(None)),
-        }
+        Self::new_with_dir(mode, original_dir)
     }
 
     pub fn new_with_dir(mode: SandboxMode, original_dir: PathBuf) -> Self {
         Self {
             mode: Arc::new(std::sync::RwLock::new(mode)),
+            cargo_build_dir: cargo_build_dir(&original_dir),
             original_dir,
-            worktree_state: Arc::new(tokio::sync::Mutex::new(None)),
+            worktree: Arc::default(),
+            forks: Arc::default(),
+            transfer: Arc::default(),
         }
+    }
+
+    /// An isolated copy for a subagent, merged back into this sandbox by [`Self::merge`].
+    /// `None` if that is not possible here (no git repository, Docker, Wasm).
+    pub async fn fork(&self) -> Result<Option<Self>> {
+        let base = match self.get_mode() {
+            SandboxMode::Local => self.original_dir.clone(),
+            SandboxMode::Worktree => self.ensure_worktree().await?,
+            _ => return Ok(None),
+        };
+        if !worktree::is_supported(&base) {
+            return Ok(None);
+        }
+        let mut fork = Self::new_with_dir(SandboxMode::Worktree, base);
+        fork.transfer = self.transfer.clone();
+        fork.cargo_build_dir = self.cargo_build_dir.clone();
+        self.lock_forks().push(fork.clone());
+        Ok(Some(fork))
+    }
+
+    fn lock_forks(&self) -> std::sync::MutexGuard<'_, Vec<SharedSandbox>> {
+        self.forks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Finish a fork: apply its changes here, or set them aside if its agent failed.
+    pub async fn merge(&self, fork: &SharedSandbox, success: bool) -> Result<MergeReport> {
+        let report = fork.finish_worktree(success).await;
+        self.lock_forks()
+            .retain(|f| !Arc::ptr_eq(&f.worktree, &fork.worktree));
+        report
     }
 
     pub fn set_mode(&self, mode: SandboxMode) {
@@ -629,262 +634,168 @@ impl SharedSandbox {
         self.mode.read().map(|r| *r).unwrap_or(SandboxMode::Local)
     }
 
-    async fn ensure_worktree(&self) -> Result<PathBuf> {
-        let mut lock = self.worktree_state.lock().await;
-        if let Some(ref info) = *lock {
-            return Ok(info.path.clone());
+    /// Directory the current mode works in, without creating a worktree just to read.
+    async fn root(&self) -> PathBuf {
+        match self.get_mode() {
+            SandboxMode::Worktree => match &*self.worktree.lock().await {
+                Some(worktree) => worktree.path(),
+                None => self.original_dir.clone(),
+            },
+            SandboxMode::Wasm => WasmSandbox::new().jail_dir,
+            _ => self.original_dir.clone(),
         }
+    }
 
-        let is_git = std::process::Command::new("git")
-            .arg("rev-parse")
-            .arg("--is-inside-work-tree")
-            .current_dir(&self.original_dir)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-
-        if !is_git {
-            tracing::warn!("Not inside a git repository. Falling back to original directory.");
-            return Ok(self.original_dir.clone());
-        }
-
-        let repo_name = self
-            .original_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("helix-repo");
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let branch_name = format!("helix-agent-{:x}", nanos);
-
-        let worktrees_base = if let Ok(val) = std::env::var("HELIX_WORKTREE_DIR") {
-            PathBuf::from(val)
-        } else if let Some(base_dirs) = directories::BaseDirs::new() {
-            let candidate = base_dirs.home_dir().join(".worktrees");
-            if std::fs::create_dir_all(&candidate).is_ok() {
-                candidate
-            } else {
-                std::env::temp_dir().join(".helix_worktrees")
+    /// Resolve a path for a read-only host-side tool. Returns `(workspace root, target)`.
+    pub async fn resolve(&self, path: &str) -> Result<(PathBuf, PathBuf)> {
+        let target = match self.get_mode() {
+            SandboxMode::Local => LocalSandbox::new(self.original_dir.clone()).resolve(path)?,
+            SandboxMode::Worktree => {
+                LocalSandbox::new(self.root().await).resolve(&self.relocate(path))?
             }
-        } else {
-            std::env::temp_dir().join(".helix_worktrees")
+            SandboxMode::Docker => DockerSandbox::new().translate_path(path)?,
+            SandboxMode::Wasm => WasmSandbox::new().translate_path(path)?,
+            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
         };
-        let worktree_path = worktrees_base.join(repo_name).join(&branch_name);
-
-        if let Some(parent) = worktree_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let output = tokio::process::Command::new("git")
-            .arg("worktree")
-            .arg("add")
-            .arg(&worktree_path)
-            .arg("-b")
-            .arg(&branch_name)
-            .current_dir(&self.original_dir)
-            .output()
-            .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!(
-                "Failed to create git worktree: {}. Falling back to original directory.",
-                stderr
-            );
-            return Ok(self.original_dir.clone());
-        }
-
-        let files_to_copy = vec![
-            ".env",
-            "mcp_config.json",
-            ".cargo/config.toml",
-            "Cargo.lock",
-        ];
-
-        for file in files_to_copy {
-            let src = self.original_dir.join(file);
-            if src.exists() {
-                let dest = worktree_path.join(file);
-                if let Some(parent) = dest.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let _ = tokio::fs::copy(&src, &dest).await;
-            }
-        }
-
-        let guard = Arc::new(WorktreeGuard {
-            original_dir: self.original_dir.clone(),
-            worktree_path: worktree_path.clone(),
-            branch_name: branch_name.clone(),
-        });
-
-        *lock = Some(WorktreeInfo {
-            path: worktree_path.clone(),
-            _guard: guard,
-        });
-
-        Ok(worktree_path)
+        let root = self.root().await;
+        Ok((root.canonicalize().unwrap_or(root), target))
     }
 
-    pub async fn sync_changes_back(&self) -> Result<()> {
-        let lock = self.worktree_state.lock().await;
-        if let Some(ref info) = *lock {
-            let output = tokio::process::Command::new("git")
-                .arg("status")
-                .arg("--porcelain")
-                .current_dir(&info.path)
-                .output()
-                .await?;
-
-            if !output.status.success() {
-                anyhow::bail!("Failed to get git status in worktree");
-            }
-
-            let status_str = String::from_utf8_lossy(&output.stdout);
-            for line in status_str.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let status_code = &line[..2];
-                let file_path_str = &line[3..];
-                let file_path_str = file_path_str.trim_matches('"');
-
-                let src = info.path.join(file_path_str);
-                let dest = self.original_dir.join(file_path_str);
-
-                if status_code.contains('D') {
-                    if dest.exists() {
-                        let _ = tokio::fs::remove_file(&dest).await;
-                    }
-                } else if src.exists() {
-                    if let Some(parent) = dest.parent() {
-                        let _ = tokio::fs::create_dir_all(parent).await;
-                    }
-                    tokio::fs::copy(&src, &dest).await?;
-                }
-            }
-        }
-        Ok(())
+    /// The directory whose files the user sees change.
+    pub fn original_dir(&self) -> &Path {
+        &self.original_dir
     }
 
-    pub async fn finish_turn(&self, success: bool) -> Result<()> {
-        if success && let Err(e) = self.sync_changes_back().await {
-            tracing::error!("Failed to sync worktree changes back: {}", e);
+    /// Absolute paths into the user's checkout mean the same file in the worktree.
+    fn relocate(&self, path: &str) -> String {
+        match Path::new(path).strip_prefix(&self.original_dir) {
+            Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => path.to_string(),
         }
-        let mut lock = self.worktree_state.lock().await;
-        *lock = None;
-        Ok(())
+    }
+
+    async fn ensure_worktree(&self) -> Result<PathBuf> {
+        let slot = self.worktree.clone();
+        let original = self.original_dir.clone();
+        let transfer = self.transfer.clone();
+        // The slot is filled inside the task, so a cancelled turn still knows its worktree.
+        tokio::task::spawn_blocking(move || {
+            let mut slot = slot.blocking_lock();
+            if let Some(worktree) = &*slot {
+                return Ok(worktree.path());
+            }
+            let _transfer = transfer.lock().unwrap_or_else(|e| e.into_inner());
+            // No silent fallback: running unisolated must be the user's decision.
+            let worktree = Worktree::create(&original)?;
+            let path = worktree.path();
+            super::policy::register_workspace_copy(path.clone());
+            *slot = Some(worktree);
+            Ok(path)
+        })
+        .await?
+    }
+
+    async fn finish_worktree(&self, success: bool) -> Result<MergeReport> {
+        let Some(worktree) = self.worktree.lock().await.take() else {
+            return Ok(MergeReport::default());
+        };
+        let transfer = self.transfer.clone();
+        tokio::task::spawn_blocking(move || {
+            let _transfer = transfer.lock().unwrap_or_else(|e| e.into_inner());
+            worktree.finish(success)
+        })
+        .await?
+    }
+
+    /// Merge (or set aside) the turn's worktree. Returns a message the user should see.
+    pub async fn finish_turn(&self, success: bool) -> Result<Option<String>> {
+        // Subagents that were still working when the turn was cancelled.
+        let forks = std::mem::take(&mut *self.lock_forks());
+        let mut messages = Vec::new();
+        for fork in forks {
+            messages.extend(fork.finish_worktree(false).await?.message());
+        }
+        messages.extend(self.finish_worktree(success).await?.message());
+        Ok((!messages.is_empty()).then(|| messages.join("\n")))
+    }
+
+    fn in_worktree(&self, path: PathBuf) -> LocalSandbox {
+        if let Some(dir) = &self.cargo_build_dir {
+            let _ = std::fs::create_dir_all(dir); // only existing directories can be made writable
+        }
+        let mut local = LocalSandbox::new(path);
+        // Dependencies are compiled once and shared; the results stay in the worktree.
+        local.env.extend(
+            self.cargo_build_dir
+                .clone()
+                .map(|dir| ("CARGO_BUILD_BUILD_DIR", dir)),
+        );
+        local
+    }
+
+    /// Run a command at the top of the workspace, wherever earlier commands left the shell.
+    pub async fn run_at_root(&self, cmd: &str, timeout: Duration) -> Result<CommandResult> {
+        if self.get_mode() == SandboxMode::Docker {
+            let cmd = format!("(cd /workspace && {cmd}\n)");
+            return self.execute_with_timeout(&cmd, timeout).await;
+        }
+        self.execute_with_timeout(cmd, timeout).await
+    }
+
+    /// Backend for the current mode. `writes` decides whether a worktree is created.
+    async fn backend(&self, writes: bool) -> Result<Box<dyn SandboxBackend>> {
+        Ok(match self.get_mode() {
+            SandboxMode::Local => Box::new(LocalSandbox::new(self.original_dir.clone())),
+            SandboxMode::Worktree if writes => {
+                Box::new(self.in_worktree(self.ensure_worktree().await?))
+            }
+            SandboxMode::Worktree => Box::new(LocalSandbox::new(self.root().await)),
+            SandboxMode::Docker => Box::new(DockerSandbox::new()),
+            SandboxMode::Wasm => Box::new(WasmSandbox::new()),
+            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
+        })
+    }
+
+    fn map_path(&self, path: &str) -> String {
+        if self.get_mode() == SandboxMode::Worktree {
+            self.relocate(path)
+        } else {
+            path.to_string()
+        }
     }
 }
 
 #[async_trait]
 impl SandboxBackend for SharedSandbox {
-    async fn execute_command(&self, cmd: &str) -> Result<CommandResult> {
-        let mode = self.get_mode();
-        match mode {
-            SandboxMode::Local => {
-                LocalSandbox::new(self.original_dir.clone())
-                    .execute_command(cmd)
-                    .await
-            }
-            SandboxMode::Worktree => {
-                let wt_path = self.ensure_worktree().await?;
-                LocalSandbox::new(wt_path).execute_command(cmd).await
-            }
-            SandboxMode::Docker => DockerSandbox::new().execute_command(cmd).await,
-            SandboxMode::Wasm => WasmSandbox::new().execute_command(cmd).await,
-            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
-        }
+    async fn execute_with_timeout(&self, cmd: &str, timeout: Duration) -> Result<CommandResult> {
+        let backend = self.backend(true).await?;
+        backend.execute_with_timeout(cmd, timeout).await
     }
 
     async fn read_file(&self, path: &str) -> Result<String> {
-        let mode = self.get_mode();
-        match mode {
-            SandboxMode::Local => {
-                LocalSandbox::new(self.original_dir.clone())
-                    .read_file(path)
-                    .await
-            }
-            SandboxMode::Worktree => {
-                let wt_path = {
-                    let lock = self.worktree_state.lock().await;
-                    lock.as_ref().map(|info| info.path.clone())
-                };
-                let base = wt_path.unwrap_or_else(|| self.original_dir.clone());
-                LocalSandbox::new(base).read_file(path).await
-            }
-            SandboxMode::Docker => DockerSandbox::new().read_file(path).await,
-            SandboxMode::Wasm => WasmSandbox::new().read_file(path).await,
-            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
-        }
+        let backend = self.backend(false).await?;
+        backend.read_file(&self.map_path(path)).await
     }
 
     async fn read_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let mode = self.get_mode();
-        match mode {
-            SandboxMode::Local => {
-                LocalSandbox::new(self.original_dir.clone())
-                    .read_bytes(path)
-                    .await
-            }
-            SandboxMode::Worktree => {
-                let wt_path = {
-                    let lock = self.worktree_state.lock().await;
-                    lock.as_ref().map(|info| info.path.clone())
-                };
-                let base = wt_path.unwrap_or_else(|| self.original_dir.clone());
-                LocalSandbox::new(base).read_bytes(path).await
-            }
-            SandboxMode::Docker => DockerSandbox::new().read_bytes(path).await,
-            SandboxMode::Wasm => WasmSandbox::new().read_bytes(path).await,
-            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
-        }
+        let backend = self.backend(false).await?;
+        backend.read_bytes(&self.map_path(path)).await
     }
 
     async fn write_file(&self, path: &str, content: &str) -> Result<()> {
-        let mode = self.get_mode();
-        match mode {
-            SandboxMode::Local => {
-                LocalSandbox::new(self.original_dir.clone())
-                    .write_file(path, content)
-                    .await
-            }
-            SandboxMode::Worktree => {
-                let wt_path = self.ensure_worktree().await?;
-                LocalSandbox::new(wt_path).write_file(path, content).await
-            }
-            SandboxMode::Docker => DockerSandbox::new().write_file(path, content).await,
-            SandboxMode::Wasm => WasmSandbox::new().write_file(path, content).await,
-            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
-        }
+        let backend = self.backend(true).await?;
+        backend.write_file(&self.map_path(path), content).await
     }
 
     async fn list_dir(&self, path: &str, max_depth: usize) -> Result<String> {
-        let mode = self.get_mode();
-        match mode {
-            SandboxMode::Local => {
-                LocalSandbox::new(self.original_dir.clone())
-                    .list_dir(path, max_depth)
-                    .await
-            }
-            SandboxMode::Worktree => {
-                let wt_path = {
-                    let lock = self.worktree_state.lock().await;
-                    lock.as_ref().map(|info| info.path.clone())
-                };
-                let base = wt_path.unwrap_or_else(|| self.original_dir.clone());
-                LocalSandbox::new(base).list_dir(path, max_depth).await
-            }
-            SandboxMode::Docker => DockerSandbox::new().list_dir(path, max_depth).await,
-            SandboxMode::Wasm => WasmSandbox::new().list_dir(path, max_depth).await,
-            SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
-        }
+        let backend = self.backend(false).await?;
+        backend.list_dir(&self.map_path(path), max_depth).await
     }
 }
 
+/// Resolve `user_path` inside `base_dir`, following symlinks, and refuse anything outside it.
+/// This is containment, not consent: no approval setting relaxes it.
 pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
     let raw_path = base_dir.join(user_path);
     // Normalize path by resolving components
@@ -935,6 +846,10 @@ pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<Pat
         // Resolve closest existing ancestor
         let mut ancestor = normalized.as_path();
         while let Some(parent) = ancestor.parent() {
+            // Writing through a dangling symlink would create its target, wherever that is.
+            if ancestor.symlink_metadata().is_ok() {
+                anyhow::bail!("Access denied: '{}' is a broken symlink", user_path);
+            }
             if parent.exists() {
                 ancestor = parent;
                 break;
@@ -960,7 +875,7 @@ pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<Pat
         }
     };
 
-    if !crate::cli::helpers::is_auto_approve() && !canonical_target.starts_with(&canonical_base) {
+    if !canonical_target.starts_with(&canonical_base) {
         anyhow::bail!(
             "Access denied: path '{}' is outside the workspace root '{}'",
             user_path,
@@ -1076,59 +991,40 @@ mod tests {
 
     #[tokio::test]
     async fn test_worktree_sandbox_lifecycle() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let repo_dir = temp_dir.path().join("repo");
-        let _ = std::fs::create_dir_all(&repo_dir);
+        let (_dir, repo) = crate::tools::worktree::tests::repo();
+        let sandbox = SharedSandbox::new_with_dir(SandboxMode::Worktree, repo.clone());
 
-        let init_ok = std::process::Command::new("git")
-            .arg("init")
-            .current_dir(&repo_dir)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !init_ok {
-            return;
+        // Absolute paths into the checkout are redirected to the worktree.
+        let absolute = repo.join("new.txt");
+        let absolute_str = absolute.to_str().unwrap();
+        sandbox.write_file(absolute_str, "content").await.unwrap();
+        assert!(!absolute.exists());
+        assert_eq!(sandbox.read_file("new.txt").await.unwrap(), "content");
+
+        assert_eq!(sandbox.finish_turn(true).await.unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&absolute).unwrap(), "content");
+    }
+
+    #[test]
+    fn test_containment_ignores_auto_approve() {
+        crate::cli::helpers::set_auto_approve(true);
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["../escaped.txt", "/etc/passwd", "a/../../x"] {
+            assert!(resolve_and_validate_path(dir.path(), path).is_err());
         }
+        assert!(DockerSandbox::new().translate_path("../x").is_err());
+        assert!(resolve_and_validate_path(dir.path(), "new/dir/file.txt").is_ok());
+    }
 
-        // Configure git user and commit an initial file so HEAD exists for git worktree
-        let _ = std::process::Command::new("git")
-            .args(["config", "user.email", "test@example.com"])
-            .current_dir(&repo_dir)
-            .status();
-        let _ = std::process::Command::new("git")
-            .args(["config", "user.name", "Test"])
-            .current_dir(&repo_dir)
-            .status();
-        let dummy = repo_dir.join("init.txt");
-        let _ = std::fs::write(&dummy, "init");
-        let _ = std::process::Command::new("git")
-            .args(["add", "."])
-            .current_dir(&repo_dir)
-            .status();
-        let _ = std::process::Command::new("git")
-            .args(["commit", "-m", "init"])
-            .current_dir(&repo_dir)
-            .status();
-
-        let worktree_dir = temp_dir.path().join("worktrees");
-        unsafe {
-            std::env::set_var("HELIX_WORKTREE_DIR", &worktree_dir);
-        }
-        let worktree_sb = SharedSandbox::new_with_dir(SandboxMode::Worktree, repo_dir.clone());
-
-        let test_file = "test_worktree_file.txt";
-        let res = worktree_sb.write_file(test_file, "temporary content").await;
-        if res.is_ok() {
-            let content = worktree_sb.read_file(test_file).await.unwrap();
-            assert_eq!(content, "temporary content");
-
-            let orig_file_path = repo_dir.join(test_file);
-            assert!(!orig_file_path.exists());
-
-            worktree_sb.finish_turn(true).await.unwrap();
-            assert!(orig_file_path.exists());
-            let synced = std::fs::read_to_string(&orig_file_path).unwrap();
-            assert_eq!(synced, "temporary content");
-        }
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_cannot_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("new"), dir.path().join("dangling"))
+            .unwrap();
+        assert!(resolve_and_validate_path(dir.path(), "link/file").is_err());
+        assert!(resolve_and_validate_path(dir.path(), "dangling").is_err());
     }
 }

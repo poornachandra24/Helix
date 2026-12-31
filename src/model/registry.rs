@@ -202,9 +202,28 @@ pub fn resolve_headroom(
 // Public entry point
 // ──────────────────────────────────────────────
 
+/// Largest context requested from a local Ollama server unless the user overrides it. The whole
+/// window is allocated in RAM/VRAM up front, so a model's advertised 128k rarely fits.
+const LOCAL_OLLAMA_WINDOW: usize = 16_384;
+
 /// Resolve the context window for the currently active model.
-/// Returns the override if set, otherwise probes offline catalog, provider, and external sources.
 pub async fn resolve_context_window(config: &AppConfig, client: &Client) -> usize {
+    let window = detect_context_window(config, client).await;
+    let is_local_ollama = config
+        .providers
+        .iter()
+        .find(|p| p.name == config.active_provider)
+        .is_some_and(|p| p.api_format == ApiFormat::OllamaNative)
+        && !config.active_model.ends_with("cloud");
+    if config.context_window_override.is_none() && is_local_ollama {
+        window.min(LOCAL_OLLAMA_WINDOW)
+    } else {
+        window
+    }
+}
+
+/// Returns the override if set, otherwise probes offline catalog, provider, and external sources.
+async fn detect_context_window(config: &AppConfig, client: &Client) -> usize {
     if let Some(override_val) = config.context_window_override {
         tracing::info!(
             context_window = override_val,

@@ -1,4 +1,5 @@
 use crate::tools::Tool;
+use crate::tools::policy::ApprovalRequest;
 use anyhow::Result;
 use async_trait::async_trait;
 use rmcp::{
@@ -17,20 +18,6 @@ use tokio::process::Command;
 
 const DEFAULT_MCP_INIT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MCP_CALL_TIMEOUT_SECS: u64 = 60;
-const MCP_OUTPUT_MAX_BYTES: usize = 8_000;
-
-fn truncate_mcp_output(s: String) -> String {
-    if s.len() > MCP_OUTPUT_MAX_BYTES {
-        let end = s.floor_char_boundary(MCP_OUTPUT_MAX_BYTES);
-        format!(
-            "{}...\n[MCP OUTPUT TRUNCATED at {} bytes]",
-            &s[..end],
-            MCP_OUTPUT_MAX_BYTES
-        )
-    } else {
-        s
-    }
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,7 +26,8 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub args: Vec<String>,
     pub env: Option<HashMap<String, String>>,
-    /// Optional field to force confirmation for all tools in this server.
+    /// Whether this server's tools need approval. By default every tool does, except those the
+    /// server marks as read-only.
     pub requires_confirmation: Option<bool>,
     /// Optional timeout in seconds for MCP initialize/list/call requests.
     pub timeout_secs: Option<u64>,
@@ -92,6 +80,20 @@ impl Tool for McpWrappedTool {
         self.requires_confirmation
     }
 
+    fn timeout(&self, _args: &Value) -> Duration {
+        self.call_timeout + Duration::from_secs(5)
+    }
+
+    async fn approval(&self, args: &Value) -> Result<Option<ApprovalRequest>> {
+        Ok(self.requires_confirmation.then(|| ApprovalRequest {
+            summary: format!(
+                "Call MCP tool '{}' on server '{}'",
+                self.remote_name, self.server_name
+            ),
+            details: serde_json::to_string_pretty(args).ok(),
+        }))
+    }
+
     async fn call(&self, args: Value) -> Result<String> {
         let json_args = match args {
             Value::Object(map) => Some(map),
@@ -104,22 +106,6 @@ impl Tool for McpWrappedTool {
                 );
             }
         };
-
-        if self.requires_confirmation {
-            let desc = format!(
-                "Call MCP tool '{}' on server '{}'",
-                self.remote_name, self.server_name
-            );
-            let details = json_args
-                .as_ref()
-                .map(|m| serde_json::to_string_pretty(m).unwrap_or_default());
-            if !crate::cli::helpers::confirm_agent_action(&self.name, &desc, details.as_deref())? {
-                return Ok(format!(
-                    "User denied MCP tool '{}'. No action executed.",
-                    self.name
-                ));
-            }
-        }
 
         let mut params = CallToolRequestParams::new(self.remote_name.clone());
         if let Some(args) = json_args {
@@ -167,7 +153,7 @@ impl Tool for McpWrappedTool {
             }
         }
 
-        let text = truncate_mcp_output(parts.join("\n"));
+        let text = crate::tools::output::fit(parts.join("\n"), "MCP OUTPUT");
 
         if result.is_error.unwrap_or(false) {
             anyhow::bail!("MCP tool error ({}): {}", self.name, text);
@@ -205,7 +191,13 @@ impl McpRegistry {
         }
 
         let content = std::fs::read_to_string(config_path)?;
-        let config: McpConfig = serde_json::from_str(&content)?;
+        self.initialize(&content).await
+    }
+
+    /// Spawn the servers described by `config_json` and return their wrapped tools.
+    pub async fn initialize(&mut self, config_json: &str) -> Result<Vec<McpWrappedTool>> {
+        self.statuses.clear();
+        let config: McpConfig = serde_json::from_str(config_json)?;
         let mut wrapped_tools = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -277,7 +269,6 @@ impl McpRegistry {
             let peer = running_service.peer().clone();
             match tokio::time::timeout(init_timeout, peer.list_all_tools()).await {
                 Ok(Ok(tools)) => {
-                    let req_confirm = server_config.requires_confirmation.unwrap_or(false);
                     let mut server_tool_names = Vec::new();
                     for t in tools {
                         let remote_name = t.name.to_string();
@@ -293,6 +284,11 @@ impl McpRegistry {
                         };
                         seen_names.insert(registered_name.clone());
 
+                        let read_only = t
+                            .annotations
+                            .as_ref()
+                            .and_then(|a| a.read_only_hint)
+                            .unwrap_or(false);
                         let schema_val = serde_json::to_value(&t.input_schema)?;
                         server_tool_names.push(registered_name.clone());
                         wrapped_tools.push(McpWrappedTool {
@@ -302,7 +298,9 @@ impl McpRegistry {
                             description: t.description.unwrap_or_default().to_string(),
                             input_schema: schema_val,
                             peer: peer.clone(),
-                            requires_confirmation: req_confirm,
+                            requires_confirmation: server_config
+                                .requires_confirmation
+                                .unwrap_or(!read_only),
                             call_timeout,
                         });
                         println!("   ↳ Registered MCP tool: {}", registered_name);

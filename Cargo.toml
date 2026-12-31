@@ -3,13 +3,12 @@ name = "helix"
 version = "0.6.0"
 edition = "2024"
 authors = ["Poornachandra <poornachandra24@users.noreply.github.com>"]
-description = "A tiny, self-evolving autonomous AI agent harness"
+description = "An open, general-purpose AI harness you run on your own machine and can inspect"
 license = "MIT"
 repository = "https://github.com/poornachandra24/helix"
-homepage = "https://github.com/poornachandra24/helix"
 readme = "README.md"
 categories = ["development-tools", "science::artificial-intelligence"]
-keywords = ["agent", "cli", "ai", "self-evolving", "rust"]
+keywords = ["harness", "cli", "ai", "llm", "agent"]
 
 [dependencies]
 anyhow = "1.0.102"
@@ -27,6 +26,9 @@ termimad = "0.34"
 dialoguer = "0.12.0"
 directories = "6.0.0"
 futures-util = "0.3"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
 reqwest = { version = "0.12", features = ["json", "stream"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -48,13 +50,23 @@ logfire = "0.14.0"
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 tracing-opentelemetry = "0.34"
+monty = "1.7.0"
+monty-types = "1.7.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 blas-src = { version = "0.10", features = ["openblas"] }
 openblas-src = { version = "0.10", features = ["static"] }
+landlock = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 blas-src = { version = "0.10", features = ["accelerate"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[profile.release]
+lto = "thin"
+strip = true
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs/header.html"]

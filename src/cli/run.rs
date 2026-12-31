@@ -8,6 +8,8 @@ use tokio::sync::mpsc;
 use crate::config;
 use crate::core::engine;
 use crate::core::persistence;
+use crate::core::prompt;
+use crate::core::verify;
 use crate::memory;
 use crate::memory::skills;
 use crate::tools::sandbox;
@@ -26,6 +28,8 @@ pub struct RunOptions {
     pub api_base: Option<String>,
     pub no_memory: bool,
     pub no_reflection: bool,
+    pub no_verify: bool,
+    pub swarm: bool,
     pub max_iterations: usize,
     pub thinking: Option<String>,
     pub context_window: Option<usize>,
@@ -34,7 +38,8 @@ pub struct RunOptions {
     pub output_trajectory: Option<String>,
 }
 
-pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Result<()> {
+/// Run one goal. Returns whether it succeeded; the reason for a failure has been printed.
+pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Result<bool> {
     let mut effective_config = app_config.clone();
 
     if opts.yes {
@@ -171,16 +176,16 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         None
     };
 
-    let base_system = "You are an autonomous AI software engineering agent with access to tools. \
-        Investigate the repository, locate relevant code and tests, use 'str_replace' to make precise, surgical changes, and run tests via 'bash' to verify your solution. \
-        When done, provide a clear summary of your fix and conclude without calling further tools.";
-
-    let system_prompt = base_system.to_string();
+    let system_prompt = prompt::build(
+        prompt::Surface::Headless,
+        effective_config.sandbox_mode,
+        &std::env::current_dir()?,
+    );
 
     let lookup_client = crate::model::registry::build_lookup_client();
     let context = build_context(
         &effective_config,
-        base_system,
+        &system_prompt,
         &tools.descriptors(),
         &lookup_client,
     )
@@ -193,6 +198,11 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         .with_reflection(!disable_reflection)
         .with_max_iterations(effective_max_iterations);
 
+    engine.verifier = Some(verify::Verifier::new(
+        sandbox.clone(),
+        effective_config.verify.clone(),
+    ));
+    engine.run_tests = !opts.no_verify;
     if let Some(mem) = memory_engine {
         engine = engine.with_memory(mem);
     }
@@ -203,10 +213,12 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let printer = tokio::spawn(async move {
         while let Some(token) = rx.recv().await {
-            if token == "\x02" || token == "\x03" {
-                // Ignore spinner control symbols
-            } else if token.starts_with("\x1b[S") {
-                // Ignore spinner status text
+            let is_control = matches!(token.as_str(), "\x02" | "\x03" | "\x04");
+            let is_status = token.starts_with("\x1b[S") || token.starts_with("\x1b[H");
+            if is_control || is_status {
+                // Spinner updates and reasoning are for the interactive display only.
+            } else if token == "\x1b[R" {
+                println!();
             } else if token.starts_with("\x1b[T") {
                 let msg = token.strip_prefix("\x1b[T").unwrap_or("");
                 println!("{}", msg);
@@ -218,40 +230,38 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         }
     });
 
-    let actual_mode = if effective_config.sandbox_mode == sandbox::SandboxMode::Worktree {
-        if sandbox::requires_worktree(&opts.goal) {
-            sandbox::SandboxMode::Worktree
-        } else {
-            sandbox::SandboxMode::Local
-        }
-    } else {
-        effective_config.sandbox_mode
-    };
-    sandbox.set_mode(actual_mode);
+    sandbox.set_mode(effective_config.sandbox_mode);
 
-    let run_res = tokio::select! {
-        res = engine.run_turn_with_images(&system_prompt, &opts.goal, &opts.images, Some(tx)) => {
+    let mut goal = opts.goal.clone();
+    if opts.swarm {
+        goal.push_str(crate::tools::swarm::REQUEST);
+    }
+    let started = std::time::Instant::now();
+    let mut run_res = tokio::select! {
+        res = engine.run_turn_with_images(&system_prompt, &goal, &opts.images, Some(tx)) => {
             printer.await.ok();
-            match res {
-                Ok(out) => {
-                    println!("\n\n{}", style("✔ Done.").green().bold());
-                    let _ = sandbox.finish_turn(true).await;
-                    Ok(out)
-                }
-                Err(e) => {
-                    println!("\n{}", style(format!("✘ Error: {}", e)).red());
-                    let _ = sandbox.finish_turn(false).await;
-                    Err(e)
-                }
-            }
+            res
         }
         _ = tokio::signal::ctrl_c() => {
             printer.abort();
-            println!("\n{}", style("[⛔ Cancelled]").red().bold());
-            let _ = sandbox.finish_turn(false).await;
-            anyhow::bail!("Execution cancelled by user")
+            Err(anyhow::anyhow!("Execution cancelled by user"))
         }
     };
+    let finished = sandbox.finish_turn(run_res.is_ok()).await;
+    match &run_res {
+        Ok(_) => println!("\n\n{}", style("✔ Done.").green().bold()),
+        Err(e) => println!("\n{}", style(format!("✘ {e:#}")).red()),
+    }
+    match finished {
+        Ok(Some(message)) => println!("{message}"),
+        Ok(None) => {}
+        Err(e) => {
+            println!("{}", style(format!("✘ {e:#}")).red());
+            if run_res.is_ok() {
+                run_res = Err(e);
+            }
+        }
+    }
 
     if let Some(ref traj_path) = opts.output_trajectory {
         let traj_json = serde_json::json!({
@@ -259,12 +269,21 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
             "model": effective_config.active_model,
             "provider": effective_config.active_provider,
             "success": run_res.is_ok(),
+            "error": run_res.as_ref().err().map(|e| e.to_string()),
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "steps": engine.last_turn.steps,
+            "tool_calls": engine.last_turn.tool_calls,
+            "tools": engine.last_turn.tools,
+            "usage": engine.usage(), // also complete when the turn was cancelled
+            "changed_files": engine.last_turn.changed,
+            "verification": engine.last_turn.verification.label(),
             "messages_count": engine.global_messages.len(),
             "history": engine.global_messages
         });
-        if let Ok(content) = serde_json::to_string_pretty(&traj_json) {
-            let _ = std::fs::write(traj_path, content);
-            println!("Trajectory exported to: {}", traj_path);
+        let content = serde_json::to_string_pretty(&traj_json)?;
+        match config::write_private(std::path::Path::new(traj_path), content.as_bytes()) {
+            Ok(()) => println!("Trajectory exported to: {}", traj_path),
+            Err(e) => eprintln!("⚠️  Could not write trajectory to {traj_path}: {e}"),
         }
     }
 
@@ -272,6 +291,5 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         telemetry.flush().await;
     }
 
-    let _ = run_res?;
-    Ok(())
+    Ok(run_res.is_ok())
 }
