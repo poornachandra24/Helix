@@ -179,8 +179,13 @@ fn with_implied_run(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString
     args
 }
 
+fn main() -> Result<()> {
+    helix::return_freed_memory();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse_from(with_implied_run(std::env::args_os().collect()));
 
     // Check for uninstall flag or subcommand first before loading config

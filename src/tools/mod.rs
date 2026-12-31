@@ -26,7 +26,7 @@ pub mod sandbox;
 pub mod scope;
 pub mod search;
 pub mod swarm;
-mod worktree;
+pub(crate) mod worktree;
 
 #[cfg(test)]
 pub(crate) use worktree::tests::repo as worktree_test_repo;

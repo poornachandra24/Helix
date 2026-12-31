@@ -165,6 +165,22 @@ pub mod memory;
 pub mod model;
 pub mod tools;
 
+/// Give large blocks of memory back to the system as soon as they are freed.
+///
+/// By default glibc keeps them for reuse once a few have been freed. The embedding model is loaded
+/// and dropped repeatedly, so Helix would grow each time.
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: only sets a number inside the allocator; called before other threads start.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 128 * 1024) };
+    }
+}
+
 // Compatibility shims for GLIBC 2.38 C23 string parsing functions to run
 // precompiled ONNX Runtime on older GLIBC versions (e.g. Ubuntu 22.04 with GLIBC 2.35)
 unsafe extern "C" {

@@ -87,13 +87,20 @@ impl LocalSandbox {
 #[async_trait]
 impl SandboxBackend for LocalSandbox {
     async fn execute_with_timeout(&self, cmd: &str, timeout: Duration) -> Result<CommandResult> {
-        let (shell, flag) = if cfg!(target_os = "windows") {
-            ("cmd", "/c")
-        } else {
-            ("sh", "-c")
+        #[cfg(windows)]
+        let mut command = {
+            // cmd.exe has its own quoting rules, so pass the text unchanged.
+            let mut command = Command::new("cmd");
+            command.raw_arg(format!("/d /s /c \"{cmd}\""));
+            command
         };
-        let mut command = Command::new(shell);
-        command.arg(flag).arg(cmd).current_dir(&self.base_dir);
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd);
+            command
+        };
+        command.current_dir(&self.base_dir);
         // Python trusts a bytecode file if the source has the same size and second of change, which
         // edits by an agent can easily have.
         command.env("PYTHONDONTWRITEBYTECODE", "1");

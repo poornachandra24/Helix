@@ -12,6 +12,8 @@ use std::process::Command;
 
 pub(super) fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>> {
     let output = Command::new("git")
+        // Files are copied and compared byte for byte.
+        .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
         .args(args)
         .current_dir(dir)
         .output()
@@ -25,6 +27,21 @@ pub(super) fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+/// Whether git changes line endings in this repository, so that files may differ from what was
+/// committed without counting as changed.
+pub(crate) fn converts_line_endings(dir: &Path) -> bool {
+    let setting = Command::new("git")
+        .args(["config", "--get", "core.autocrlf"])
+        .current_dir(dir)
+        .output();
+    setting.is_ok_and(|out| {
+        matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "true" | "input"
+        )
+    })
 }
 
 fn git_line(dir: &Path, args: &[&str]) -> Result<String> {
@@ -172,7 +189,14 @@ impl Worktree {
             &self.repo_root,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        for path in nul_list(&changed).iter().chain(&nul_list(&untracked)) {
+        let mut paths = [nul_list(&changed), nul_list(&untracked)].concat();
+        if converts_line_endings(&self.repo_root) {
+            let tracked = git(&self.repo_root, &["ls-files", "-z"])?;
+            paths.extend(nul_list(&tracked).into_iter().filter(|path| {
+                fingerprint(&self.repo_root.join(path)) != fingerprint(&self.root.join(path))
+            }));
+        }
+        for path in &paths {
             let src = self.repo_root.join(path);
             let dest = self.root.join(path);
             match src.symlink_metadata() {

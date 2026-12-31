@@ -543,7 +543,12 @@ fn nearest(root: &Path, file: &Path, marker: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 fn quote(text: &str) -> String {
+    if cfg!(windows) {
+        return format!("\"{text}\"");
+    }
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -571,10 +576,10 @@ fn edit_checks(root: &Path, files: &BTreeSet<PathBuf>) -> Vec<EditCheck> {
     let python = with(&["py"]);
     if !python.is_empty() {
         // Parsing only: nothing from the workspace is imported or executed.
-        let script = "import ast,sys\nfor f in sys.argv[1:]: ast.parse(open(f,\"rb\").read(),f)";
+        let script = "import ast,sys;[ast.parse(open(f,'rb').read(),f) for f in sys.argv[1:]]";
         checks.push(EditCheck {
             name: "Python syntax check",
-            command: format!("python3 -I -c {} {}", quote(script), list(&python)),
+            command: format!("{PYTHON} -I -c {} {}", quote(script), list(&python)),
             runs_code: false,
         });
     }

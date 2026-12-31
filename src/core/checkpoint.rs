@@ -50,6 +50,8 @@ impl Checkpoints {
 
     fn git(&self, index: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
         let mut child = Command::new("git")
+            // Record and restore the exact bytes.
+            .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args(args)
             .current_dir(&self.repo_root)
             .env("GIT_INDEX_FILE", index)
@@ -92,7 +94,8 @@ impl Checkpoints {
         let real = self
             .repo_root
             .join(String::from_utf8_lossy(&real.stdout).trim());
-        if real.is_file() {
+        // With converted line endings the index does not describe the exact bytes.
+        if real.is_file() && !crate::tools::worktree::converts_line_endings(&self.repo_root) {
             std::fs::copy(real, &index)?;
         }
         self.git(&index, &["add", "-A"], None)?;

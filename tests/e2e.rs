@@ -522,7 +522,7 @@ fn wait_for(path: &Path, child: &mut Child) {
 
 #[test]
 fn cancelling_stops_running_commands() {
-    let cmd = "touch started; sleep 2; touch orphan.txt";
+    let cmd = "touch started; sleep 6; touch orphan.txt";
     let (ws, _model) = local(vec![call("bash", json!({"cmd": cmd}))], "");
     let trajectory = ws.home.join("t.json");
     let mut child = ws
@@ -530,10 +530,13 @@ fn cancelling_stops_running_commands() {
         .spawn()
         .unwrap();
     wait_for(&ws.root.join("started"), &mut child);
+    let started = Instant::now();
     let pid = child.id().to_string();
     Command::new("kill").args(["-INT", &pid]).status().unwrap();
     assert!(!child.wait().unwrap().success());
-    std::thread::sleep(Duration::from_millis(2_500));
+    let stopped = started.elapsed();
+    assert!(stopped < Duration::from_secs(5), "took {stopped:?} to stop");
+    std::thread::sleep(Duration::from_millis(6_500) - stopped);
     assert!(!ws.exists("orphan.txt"));
     let t: Value = serde_json::from_slice(&std::fs::read(trajectory).unwrap()).unwrap();
     assert_eq!(t["usage"]["input"], 100);
