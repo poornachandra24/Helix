@@ -15,7 +15,7 @@ Helix strictly adheres to [Semantic Versioning 2.0.0](https://semver.org/). Vers
 *   **MINOR** version increments add backward-compatible functionality:
     *   Adding new commands (e.g., `/thinking`) or new options to `/config`.
     *   Introducing new built-in tools or sandbox backends.
-    *   Extending the metrics engine or the SONA embedding projection capability.
+    *   Extending the metrics engine, semantic memory or the eval suite in `evals/`.
 *   **PATCH** version increments introduce backward-compatible bug fixes:
     *   Resolving terminal display bugs, edge cases in token estimation, or path validation errors.
     *   Security patches or dependency updates.

@@ -24,6 +24,7 @@ let content_width = terminal_width.saturating_sub(8).max(40);
 ### Raw Mode & Stdin Event Loop
 The REPL uses a native `crossterm` event loop instead of synchronous blocking reads.
 - **`RawModeGuard`**: An RAII guard that manages the raw terminal transition. It automatically disables raw mode upon drop (even during panic) to prevent terminal state leakage.
+- **Input editor (`src/cli/editor.rs`)**: The text and cursor live in `Buffer`; `layout` wraps them by display width, so wide characters and multi-line input keep the cursor in place. Suggestions for `/` commands and `@` files appear below the input.
 - **Bracketed Paste**: Enabled via `crossterm::event::EnableBracketedPaste`, allowing multi-line code blocks to be pasted without executing intermediate lines.
 - **Carriage Returns**: In raw mode, all newline operations must print carriage returns (`\r\n`) to prevent diagonal cascading text.
 
@@ -77,12 +78,8 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 | Element | Color | Description |
 |---------|-------|-------------|
 | Logo | Cyan (Bold) | Adaptive cyan |
-| Box border & separators | DarkGrey | Subtle borders |
-| Keys / Labels | DarkGrey (Bold) | Muted key labels |
-| Values | White | White content text |
-| Status indicator `●` | Cyan (Bold) | Header status dot |
-| Status text | Green (Bold) | Online status indicator |
-| `/help` hint | Cyan | Cyan colored hint |
+| Labels (model, workspace, …) and key hints | Dimmed | Muted text |
+| Values | Default | Shortened to the terminal width |
 
 ### User Input box (`src/cli/repl.rs`)
 
@@ -113,14 +110,8 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 |---------|-------|-------------|
 | Memory bullet `◆` | Cyan | Soft cyan |
 | Memory no-match bullet `◇` | Dimmed | Dim grey |
-| Micro-LoRA hint | Dimmed | Dim grey |
-| Tool dispatch `⦿` | Yellow | Amber/yellow |
-| Tool completed `✓` | Green | Terminal green |
-| Loop label `· loop N/20` | Dimmed | Subtle dark grey |
-| SONA label `· [sona]` | Dimmed | Mid grey |
-| SONA quality (good > 0.8) | Green | Terminal green |
-| SONA quality (ok > 0.5) | Yellow | Terminal yellow |
-| SONA quality (poor) | Red | Terminal red |
+| Verification warning `▲` | Yellow | Terminal yellow |
+| Token usage | Dimmed | Dim grey |
 
 ---
 
@@ -141,11 +132,8 @@ All post-box telemetry is sent via the `\x1b[T` token prefix through the streami
 ```
   ╰──────────────── [Elapsed: 6.18s] ─────────────────╯
 
-  ◆ Memory: Found 5 relevant workspace memories (adapted via Micro-LoRA)
-  ⦿ Tool: dispatching 1 → bash
-  ✓ 'bash' completed (219 bytes)
-  · loop 1/20
-  · [sona] quality 0.95
+  ◆ Memory: Found 5 relevant workspace memories
+  ▲ Code was changed but not tested
 ```
 
 **Rules for all telemetry messages:**
@@ -157,33 +145,27 @@ All post-box telemetry is sent via the `\x1b[T` token prefix through the streami
 
 ## 6. Agent Loop Counter
 
-The engine can run up to `max_iterations` (default: 20) tool-use iterations per turn. Each iteration emits:
+The engine can run up to `max_iterations` (default: 20) tool-use iterations per turn. The spinner shows the current one:
 
 ```
-  · loop N/20        (dim footnote after the box)
-  Working (loop N/20)...  (spinner suffix during thinking)
+  ⠋ Working (step 3)...
 ```
+
+Each tool call also prints one line describing it. Lines from subagents start with the name of the agent. Text typed during the turn replaces the spinner line until it is sent.
 
 The counter gives developers visibility into agentic behavior without overwhelming regular users with implementation detail.
 
 ---
 
-## 7. SONA Trajectory Footnote
+## 7. Verification Footnote
 
-After every completed turn, the SONA engine emits a quality score representing the turn's effectiveness (based on steps taken, healer retries, tool success rate):
-
-```
-  · [sona] quality 0.95
-```
-
-This is always present after every response. It is intentional — SONA records a trajectory for *every* turn to continuously improve Micro-LoRA weights for semantic memory retrieval. The quality score is color-coded: green (> 0.8), yellow (> 0.5), red (≤ 0.5).
+If a turn changed code and no test, build or similar command ran afterwards, or the last one failed, a yellow `▲` line says so. Nothing is shown when the change was checked or no code changed.
 
 ---
 
-## 8. Agent Confirmation Cards & Security Redaction
+## 8. Approval Prompts & Security Redaction
 
-To safeguard credentials and maintain formatting consistency, agent authorization confirmation prompts are styled using Comfy-Table with adaptive and redacted layouts:
-
-- **Redaction Utility (`redact_secrets`)**: Scans payloads using zero-dependency, pure standard library string parsing. It identifies environment variables, JSON headers, and Authorization Bearer schemes containing keywords like `key`, `token`, `secret`, or `password` and masks values of length 6 or greater with `***REDACTED***`.
-- **Dynamic Table Widths**: Rather than hardcoded dimensions, confirmation tables compute terminal width up to a maximum of 100 columns. The left label column is fixed to 18 characters, while the right payload column expands to occupy the remaining width. Long payloads auto-wrap within the right column's boundaries.
-
+- **Contents**: Shell calls show the command, file edits show a diff, a swarm shows its plan.
+- **Keys**: `y` approves once, `a` approves what the prompt names for the rest of the session, `n` or `Esc` declines. After declining you can type what Helix should do instead; `Enter` alone stops the turn.
+- **Redaction (`redact_secrets`)**: Masks known credential formats (API keys, GitHub/GitLab/Slack/AWS/Hugging Face tokens, JWTs, private keys) and assignments such as `DB_PASSWORD=...`. All other text, including whitespace, is unchanged.
+- **Spinner**: Nothing else draws on the screen while a prompt is open.

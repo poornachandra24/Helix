@@ -45,7 +45,7 @@ sandbox_mode = "docker"
 ### 2.2 Daemon Container Setup
 When sandboxing is set to `Docker`, Helix launches a background container (`rust:latest`) on startup:
 *   **Workspace Mapping**: Mapped from the host's current directory to `/workspace` inside the container.
-*   **Cache Mounting**: If present, local cargo cache directories (`~/.cargo/registry` and `~/.cargo/git`) are mounted into the container to prevent downloading dependencies repeatedly.
+*   **Mounts**: Only the workspace is mounted. Downloaded dependencies stay inside the container until it is removed.
 *   **User Ownership**: Maps container operations to the host's exact UID/GID to avoid writing root-owned files to the host.
 
 ### 2.3 Resource Boundaries

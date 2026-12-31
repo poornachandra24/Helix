@@ -26,10 +26,65 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ## [Unreleased]
 
+### Security
+*   **Consent is never assumed**: Without a terminal, calls that need approval are refused unless `--yes` or an allow rule covers them. Previously they ran.
+*   **`--yes` no longer widens the sandbox**: File tools stay inside the workspace. Use `--allow-outside-workspace` to opt out in `local` and `worktree` mode.
+*   **Project MCP servers need trust**: A repository's `mcp_config.json` is ignored until its exact contents are approved. MCP tools ask before each call unless marked read-only.
+*   **Private files**: Configuration, session logs and summaries are written with mode `0600`; an existing configuration is tightened on start. Redaction covers more token formats and leaves other text intact.
+*   **Docker sandbox**: Host cargo directories are no longer mounted.
+*   **Installers verify SHA-256 checksums** and refuse platforms without a prebuilt binary.
+
+*   **Commands write only to the workspace** on Linux (Landlock, kernel 5.19 or newer), plus temporary directories and package caches. Configure with `[confine]`; `--allow-outside-workspace` turns it off.
+*   **Typing cannot approve a call**: A prompt that appears while you type ignores keys until you pause.
+
+### Changed (behaviour)
+*   **The embedding model is loaded only when needed**, in the background, and dropped after two idle minutes. All projects share one copy in the data directory; before, each project got a 128 MB `.fastembed_cache`, which can be deleted.
+*   **Semantic memory works without its model** by searching for keywords.
+*   **Worktree mode** starts from uncommitted and untracked files, merges new directories, never overwrites files changed meanwhile, and is no longer switched off depending on words in the prompt.
+*   **Tool results carry a status**. Words like "Error" or "User denied" in a file no longer abort a turn or trigger self-correction.
+*   **Cancelling or timing out kills commands** with all their child processes; partial output is returned. `bash` accepts `timeout_secs`.
+*   **`read_file`** returns numbered lines and pages through long files.
+*   **Stable system prompt**: Time, memories and skills moved into the messages so that provider prompt caches work.
+*   **Compaction** summarizes omitted messages with the model and always keeps the current request and latest results.
+*   **Resuming a session** restores tool calls and results.
+*   **Headless runs test code changes** with the project's own tests and send failures back to the model. Use `--no-verify` to skip this.
+*   **Approvals use single keys** (`y`, `a`, `n`). Declining asks what to do instead.
+*   **A failed `helix run`** prints its error once and exits with code 1.
+*   **An invalid `config.toml` is an error** instead of being ignored.
+*   **Local Ollama** receives the context window as `num_ctx`, limited to 16,384 tokens unless overridden.
+
+### Added (harness)
+*   **Swarm**: parallel subagents with their own context windows and copies of the repository, dependencies, shared notes and three-way merges. `swarm` tool, `/swarm`, `--swarm` and `[swarm]`.
+*   **Verification**: compiler and parser errors after each edit, project tests at the end of a turn, `/verify` and `[verify]`.
+*   **Input editor**: multi-line input, word and line keys, `@file` completion, persistent history.
+*   `helix -c` continues the last session of the current directory; `helix "a goal"` works like `helix run`.
+*   Messages typed while Helix works reach the model at its next step; `Esc` stops the turn.
+*   Installed dependencies (`node_modules`, virtual environments) are available in worktrees and agent copies.
+*   One line per tool call while working, and clear messages for wrong keys, unknown models, rate limits and unreachable servers.
+*   `[permissions]` allow/deny rules, approvals for the session with diffs, `/permissions` and `/undo`.
+*   `grep` and `glob` tools; full text of shortened outputs can be read back.
+*   `AGENTS.md` project instructions.
+*   Token usage per turn and session, verification tracking, and both in `--output-trajectory`.
+*   Continuation of answers cut off by the output limit; retry without optional parameters a provider rejects.
+*   End-to-end tests with a scripted model (`tests/e2e.rs`) and a coding eval suite (`evals/`).
+
+### Fixed (harness)
+*   Docker sandbox containers kept running after Helix exited.
+*   Crash when typing after a non-ASCII character.
+*   Crash when previewing edits with multi-byte characters.
+*   Subagents sent tool results in an invalid message format.
+*   JSON examples in an answer were mistaken for tool calls.
+*   Helix now starts without semantic memory when the embedding model is unavailable.
+*   Session summaries were visible in other workspaces.
+*   Docker image build, Intel macOS release build, and release workflow start after a version bump.
+
 ### Removed
+*   **`workflow` tool**: replaced by `swarm`. Its `.helix_journal.json` could return stale results.
 *   **`ruvector-sona` Workspace Crate**: Removed the unused Micro-LoRA query-projection loop, `/optimize` command, and `sona_state.json`/`sona_weights.json` persistence. Retained the plain heuristic `turn_quality` / `dataset.quality_tier` calculation for Logfire telemetry and kept all hybrid memory (`fastembed` + `turbovec` + SQLite FTS5 RRF) and session reflection intact.
 
 ### Added
+*   **Local User & Workspace Ontology (`src/memory/ontology.rs` & `/ontology`)**: Structured SQLite knowledge graph (`ontology_entities`, `ontology_relations`) with explicit/pinned precedence, relation superseding, provenance, workspace scoping, prompt context injection, and interactive `/ontology [list|add|link|pin|unpin|forget|clear]` REPL management.
+*   **Pydantic Monty Code Mode (`run_python`, `src/tools/monty.rs`)**: Embedded `monty v1.7.0` pure-Rust Python sandbox with strict wall-clock/recursion/suspension limits, zero ambient FS/env/network access, explicit OS-call denial, and read-only `read_file`/`list_dir` host callbacks bridged through `SharedSandbox`.
 *   **TUI Autonomous Execution Toggle (`/auto`)**: Added `/auto [on|off|toggle|status]` in the REPL with a live `[auto]` prompt badge and an **Execution Mode** row in `/status`.
 *   **`/mcp` Status Command**: Displays connected/disconnected MCP servers, registered tool names, active `mcp_config.json` path, and initialization errors.
 *   **Mixed-Batch Parallel Tool Dispatch**: Read-only tools in a turn now execute concurrently via `tokio::spawn` even when other calls in the same turn require confirmation; confirmation tools run sequentially in order, and results are returned in exact original call order with a `300s` per-tool timeout guard.

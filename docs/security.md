@@ -18,18 +18,54 @@ To minimize the project's attack surface, Helix adheres to the following secure 
 
 * **Zero Unsafe Rust:** We do not allow `unsafe` blocks in Helix source code unless absolutely necessary and thoroughly reviewed by at least two core maintainers.
 * **Minimal Dependencies:** We deliberately audit and prune unused dependencies to prevent supply-chain attacks.
-* **Confirming Local Actions:** The Helix REPL prompts the user with an explicit interactive confirmation before executing any local terminal command or tool action that could affect the system state.
+* **Explicit Consent:** Every tool call passes one policy check (`src/tools/policy.rs`). Anything that changes something needs your approval, a standing rule or autonomous mode. A missing terminal is never taken as consent.
 
 ---
 
-## 3. Vulnerability Reporting & Bounty Policy
+## 3. What Protects You, and What Does Not
+
+**Consent** decides whether a call may run:
+
+1. `deny` rules in `config.toml` always win, also with `--yes`.
+2. `allow` rules, and approvals given for the session, run without asking.
+3. `--yes`, `/auto on`, `HELIX_YES` and `NON_INTERACTIVE` skip the remaining questions.
+4. Otherwise you are asked. Without a terminal the call is refused.
+
+A **swarm** asks once, showing its plan. Subagents then edit and run commands in their own copy without asking again; `deny` rules still apply. The copy protects your files from mistakes, but in `local` and `worktree` mode their commands can read the rest of the machine, as any approved command can, and change it where write confinement is not available.
+
+**Checks** that run project code (`cargo check`, tests) ask once per session; `--yes` covers them. Parsers for changed files run without asking.
+
+Rules have the form `tool` or `tool:pattern`, where `*` matches any text and the pattern is compared with the command, path or URL. An `allow` pattern for `bash` never matches a command that chains, pipes, redirects or substitutes (`cargo test; rm …`), unless it is that exact command. `deny` rules for `read_file` also apply to `grep` and `run_python`. They do not stop an approved shell command from reading the same file, so treat them as a guard against mistakes.
+
+**Containment** decides what a call can reach:
+
+| Mode | File tools | Shell commands |
+|---|---|---|
+| `local` | Workspace only | Run as you, on your machine; writes are confined on Linux |
+| `worktree` | A copy of the repository | Run as you, starting in the copy; writes are confined on Linux |
+| `docker` | Workspace only | In a container with only the workspace mounted; the network is available |
+| `wasm` | A jail directory | No shell; WebAssembly modules under `wasmi` |
+
+**Write confinement (`confine.rs`):** On Linux with Landlock (kernel 5.19 or newer) the kernel stops commands and everything they start from writing outside the workspace, its git directory, temporary directories, package caches and the directories in `[confine] writable`. `sudo` does not work inside it. It does **not** limit reading files or the network, so an approved command can still read your keys and send them somewhere. The workspace's own `.git` directory and package caches are writable, so a command can still plant code there. On macOS, Windows and older kernels commands are not confined; the start screen shows whether it is active. MCP servers are not confined.
+
+`wasmi` has a known open advisory (RUSTSEC-2026-0482). Do not rely on `wasm` mode as the only protection against hostile modules.
+
+**MCP servers** run as you, outside any sandbox. A project's `mcp_config.json` is ignored until you approve its exact contents, and `--yes` does not count as approval. MCP tools ask before each call unless the server marks them read-only.
+
+**Prompt injection:** Files, command output and web pages may contain text meant to steer the model. The system prompt tells it to ignore such instructions, which helps but is not a guarantee. Use `docker` mode and keep approvals on for untrusted repositories. `AGENTS.md` and similar files are read as instructions by design.
+
+**Local data:** The configuration file, session logs and summaries are readable by you only (`0600`). Logs are redacted for known credential formats before writing; unknown formats are kept as they are. Memory is separated by workspace.
+
+---
+
+## 4. Reporting a Vulnerability
 
 If you discover a security vulnerability in Helix, please report it responsibly:
 
 * **Do not open a public issue.**
-* Send a detailed report to **security@helix.sh** with:
+* Use the [private reporting form](https://github.com/poornachandra24/Helix/security/advisories/new) with:
   * A description of the vulnerability.
   * Steps or a proof-of-concept script to reproduce the issue.
   * Potential impact.
-* The maintainers will acknowledge your report within 48 hours and work on a patch.
+* The maintainers will respond as soon as they can and work with you on a fix.
 * Once resolved, credit will be given in the release notes and advisory.

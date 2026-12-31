@@ -78,6 +78,9 @@ Helix looks for an `mcp_config.json` configuration file in the following order o
 1.  **Current Directory**: `./mcp_config.json` (re-checked each turn for hot-reload)
 2.  **Global Config Directory**: `~/.config/helix/mcp_config.json` on Linux (`~/Library/Preferences/com.helix.helix/mcp_config.json` on macOS)
 
+### Trust
+A project's `./mcp_config.json` starts programs chosen by whoever wrote the repository. Helix shows its commands and asks before using it, and asks again whenever the file changes. Until you approve it, the global configuration is used. In scripts, pass `--trust-project-mcp` (or set `HELIX_TRUST_PROJECT_MCP=1`); `--yes` is not enough.
+
 ### Example `mcp_config.json`
 
 ```json
@@ -101,17 +104,23 @@ Helix looks for an `mcp_config.json` configuration file in the following order o
 *   `command`: The executable to run (e.g., `npx`, `python3`, `node`).
 *   `args` *(optional, defaults to `[]`)*: Arguments passed to the server process.
 *   `env` *(optional)*: Extra environment variables passed to the subprocess.
-*   `requiresConfirmation` *(optional, defaults to `false`)*: When `true`, Helix enforces interactive approval via `confirm_agent_action` before every call to tools from this server (unless `/auto on` / `--yes` is active).
+*   `requiresConfirmation` *(optional)*: Whether this server's tools need approval. By default all do, except those the server marks as read-only. `true` or `false` applies to every tool of the server.
 *   `timeoutSecs` *(optional)*: Timeout in seconds for handshake/list (default `30s`) and tool calls (default `60s`).
 
 ### Safety & Reliability Guarantees
 *   **No Core-Tool Shadowing**: Active MCP tools cannot overwrite built-in Helix tools (`bash`, `read_file`, etc.).
 *   **Collision Namespacing**: If two MCP servers expose a tool with the same name, the second is registered as `<server>__<tool>` while still invoking the remote tool by its original name.
-*   **Multi-Block & Truncated Output**: Text/resource blocks are joined with newlines, binary/image blocks emit descriptive placeholders, and responses are capped at `8,000` bytes to protect the context window.
+*   **Multi-Block & Truncated Output**: Text/resource blocks are joined with newlines, binary/image blocks emit descriptive placeholders, and long responses are shortened; the full text is saved and can be read back.
 *   **Live Status**: Run `/mcp` in the REPL to inspect connected servers, registered tool names, and initialization errors.
-*   `args`: Array of command-line arguments.
-*   `env`: Optional map of environment variables to pass to the process.
-*   `requiresConfirmation`: Optional boolean. If set to `true`, Helix will prompt the operator for confirmation before dispatching any tool from this server.
+
+---
+
+### Current Limits
+*   Only servers started as local programs (stdio) are supported, not remote HTTP servers.
+*   Subagents of a swarm cannot use MCP tools.
+*   A project's configuration replaces the global one; they are not combined.
+*   Servers start one after another, and a server that crashes is not restarted.
+*   Only tools are supported, not resources or prompts. Images returned by a tool are replaced by a placeholder.
 
 ---
 
@@ -119,9 +128,6 @@ Helix looks for an `mcp_config.json` configuration file in the following order o
 
 To prevent developers from having to restart active sessions when adding new capabilities, Helix supports zero-downtime hot-reloading for MCP configurations:
 
-1.  **File Integrity Monitor**: The core engine starts an asynchronous file watcher monitoring `mcp_config.json` (and user-defined skill directories).
-2.  **State Synchronizer**: When write updates are detected, Helix parses the new JSON config structure:
-    - **Added Servers**: Instantly initializes and handshakes with the new child processes.
-    - **Modified/Removed Servers**: Sends a termination signal (`SIGTERM` / `kill`) to obsolete processes, cleans up internal registry references, and boots replacement instances.
-    - **Registry Re-indexing**: Refreshes tool routing structures in real-time, making new tools immediately visible to the LLM system prompt on the next prompt turn.
-
+1.  After each turn Helix checks whether `mcp_config.json` changed or appeared.
+2.  If so, a project file must be approved again (see *Trust*). Then all servers are stopped and started from the new configuration.
+3.  Loaded tools that no longer exist are unloaded.

@@ -69,7 +69,7 @@ graph TD
     subgraph Target Noise Filter
         OTelLayer -->|Call-site EnvFilter| Filter{Filter Match?}
         Filter -->|tokenizers, hyper, reqwest, h2, mio| Drop[Dropped at call-site: 0 CPU / 0 alloc]
-        Filter -->|helix=info, ruvector_sona=info| Processor[core::telemetry::DynamicSpanProcessor]
+        Filter -->|helix=info| Processor[core::telemetry::DynamicSpanProcessor]
     end
 
     subgraph Background Export Pipeline
@@ -114,7 +114,7 @@ In `src/core/telemetry.rs`, the OpenTelemetry layer is wrapped with an explicit 
 ```rust
 let otel_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
     EnvFilter::new(
-        "helix=info,ruvector_sona=info,tokenizers=off,hyper=off,hyper_util=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn",
+        "helix=info,tokenizers=off,hyper=off,hyper_util=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn",
     )
 });
 let otel_layer = tracing_opentelemetry::layer()
@@ -140,20 +140,21 @@ Helix instruments these fields directly onto OpenTelemetry spans:
 ### Span Attributes
 
 #### 1. `run_turn` (Root Conversation Turn)
-* `session_id`: Unique identifier for the chat session (`YYYYMMDD_HHMMSS`).
+* `session_id`: Unique identifier for the chat session (`YYYYMMDD_HHMMSS_<process id>`).
 * `turn`: Zero-indexed integer turn number within the session.
 * `input`: The exact user query or instruction.
 * `output`: The final assistant text response.
 * `model` & `provider`: The LLM used to execute the turn.
 * `dataset.is_training_signal`: Boolean (`true`) for filtering queries.
 * `dataset.quality_tier`: Categorical rating (`"high"` | `"medium"` | `"low"`):
-  - `"high"`: SONA quality reward $\ge 0.8$ or successful turn with zero healer retries.
-  - `"medium"`: Succeeded with minor retries or quality $0.5 \le q < 0.8$.
-  - `"low"`: Tool execution failure, unresolvable syntax errors, or $q < 0.5$.
+  - `"high"`: Turn quality $\ge 0.8$ (few steps, no healer retries, code changes verified).
+  - `"medium"`: Quality $0.5 \le q < 0.8$. Unverified code changes are never rated higher.
+  - `"low"`: The turn failed, the last check after a code change failed, or $q < 0.5$.
 * `dataset.tools_used`: Comma-separated list of unique tools called (e.g. `"read_file,bash"`).
 * `dataset.has_healer_retries`: Boolean flag indicating if self-healing was triggered.
 * `dataset.healer_retry_count`: Total count of schema repair iterations.
-* `sona_quality`: Float representation of the neural trajectory reward (0.0 to 1.0).
+* `turn_quality`: The heuristic score behind the tier (0.0 to 1.0).
+* `dataset.verification`: `not_needed`, `unverified`, `passed` or `failed`.
 
 #### 2. `tool_call` (Environment Action & Observation)
 * `tool.name`: Name of the executed tool (e.g. `read_file`, `bash`, `web_search`).
@@ -205,7 +206,7 @@ SELECT
     attributes->>'input' as prompt,
     attributes->>'output' as completion,
     attributes->>'dataset.quality_tier' as preference_label,
-    attributes->>'sona_quality' as reward_score,
+    attributes->>'turn_quality' as reward_score,
     attributes->>'dataset.healer_retry_count' as retries
 FROM records
 WHERE span_name = 'run_turn'
@@ -220,7 +221,7 @@ ORDER BY start_timestamp DESC;
 
 During semantic context retrieval, Helix computes 384-dimensional dense vector embeddings using `fastembed-rs` and the offline ONNX model `bge-small-en-v1.5`.
 
-* **Bottleneck Identified via Telemetry**: `embed_text` was previously invoked twice per turn (once in `run_turn` for SONA trajectory setup and once inside `HelixMemoryEngine::search`), taking ~1.5s per invocation.
+* **Bottleneck Identified via Telemetry**: `embed_text` was previously invoked twice per turn (once in `run_turn` and once inside `HelixMemoryEngine::search`), taking ~1.5s per invocation.
 * **In-Memory Cache**: `HelixMemoryEngine` incorporates an internal embedding cache (`HashMap<String, Vec<f32>>` bounded to 512 entries).
 * **Performance Gain**: Identical query texts hit the in-memory cache in **0.001 ms**, cutting turn startup latency by **~1.5 seconds**.
 
