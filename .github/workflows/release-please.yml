@@ -11,6 +11,7 @@ on:
       - '.github/workflows/pages.yml'
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
 
@@ -19,6 +20,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run Release Please
+        id: release
         uses: google-github-actions/release-please-action@v4
         with:
           release-type: rust
+
+      # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so start the build here.
+      - name: Build Release Binaries
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
