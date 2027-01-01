@@ -180,6 +180,19 @@ pub struct Worktree {
     ignored: IgnoredFiles,
 }
 
+/// The time alone is not enough: some clocks only count microseconds, and projects with the same
+/// folder name share the directory for worktrees.
+fn unique_branch() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("helix-agent-{nanos:x}-{:x}-{count:x}", std::process::id())
+}
+
 impl Worktree {
     pub fn create(workspace: &Path) -> Result<Self> {
         let repo_root = git_line(workspace, &["rev-parse", "--show-toplevel"]).context(
@@ -191,11 +204,7 @@ impl Worktree {
         )?;
         let prefix = PathBuf::from(git_line(workspace, &["rev-parse", "--show-prefix"])?);
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let branch = format!("helix-agent-{nanos:x}");
+        let branch = unique_branch();
         let base = match std::env::var_os("HELIX_WORKTREE_DIR") {
             Some(dir) => PathBuf::from(dir),
             None => directories::BaseDirs::new()
@@ -756,6 +765,15 @@ pub(crate) mod tests {
         let report = wt.finish(true).unwrap();
         assert!(report.applied.is_empty() && report.conflicts.is_empty());
         assert_eq!(read(root.join(".env")), "A=2\n");
+    }
+
+    #[test]
+    fn worktrees_made_at_the_same_moment_have_different_names() {
+        let names: std::collections::HashSet<String> = (0..1000).map(|_| unique_branch()).collect();
+        assert_eq!(names.len(), 1000);
+        let count = |name: &String| name.rsplit('-').next().unwrap().to_string();
+        let counts: std::collections::HashSet<String> = names.iter().map(count).collect();
+        assert_eq!(counts.len(), 1000, "must not depend on the clock");
     }
 
     #[test]

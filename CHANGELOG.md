@@ -68,6 +68,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   Resumed sessions lost the answers to greetings.
 *   Session summaries and facts from `/ontology` were visible in other workspaces.
 *   Worktree mode and swarms lost changes to files ignored by git (such as `.env`), cloned repositories and executable bits.
+*   Two worktrees created at the same moment could get the same name.
 *   `/undo` stopped halfway if the turn had cloned a repository. It now also says how to get an undone version back.
 *   `helix run` hung instead of reporting an image that does not exist.
 *   Only one language was tested when a turn changed several. JSX in `.js` files was reported as an error.
