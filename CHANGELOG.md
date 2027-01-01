@@ -4,6 +4,13 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ---
 
+## [0.7.1](https://github.com/poornachandra24/Helix/compare/v0.7.0...v0.7.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* limit the context window of local Ollama however it was chosen ([#48](https://github.com/poornachandra24/Helix/issues/48)) ([341421e](https://github.com/poornachandra24/Helix/commit/341421e7359ab0367c64f7add09ac12c683de581))
+
 ## [0.7.0](https://github.com/poornachandra24/Helix/compare/v0.6.0...v0.7.0) (2027-01-01)
 
 ### Before you upgrade
