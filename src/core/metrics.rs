@@ -1,3 +1,4 @@
+use crate::model::TokenUsage;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -21,6 +22,8 @@ pub struct TurnMetrics {
     /// Whether context compaction fired at least once during this turn.
     pub compaction_fired: bool,
     pub ended_with_error: bool,
+    #[serde(default)]
+    pub usage: TokenUsage,
     pub timestamp: String,
 }
 
@@ -41,6 +44,8 @@ pub struct SessionSummary {
     pub compaction_rate_per_10: f64,
     /// Fraction of turns that ended with an error.
     pub error_rate: f64,
+    #[serde(default)]
+    pub total_usage: TokenUsage,
 }
 
 // ──────────────────────────────────────────────
@@ -88,6 +93,11 @@ impl MetricsCollector {
         let compaction_count = self.turns.iter().filter(|t| t.compaction_fired).count();
         let error_count = self.turns.iter().filter(|t| t.ended_with_error).count();
 
+        let mut total_usage = TokenUsage::default();
+        for turn in &self.turns {
+            total_usage.add(turn.usage);
+        }
+
         SessionSummary {
             session_id: self.session_id.clone(),
             turn_count: n,
@@ -99,6 +109,7 @@ impl MetricsCollector {
             total_healer_retries: self.turns.iter().map(|t| t.healer_retries).sum(),
             compaction_rate_per_10: compaction_count as f64 / n as f64 * 10.0,
             error_rate: error_count as f64 / n as f64,
+            total_usage,
         }
     }
 
@@ -147,6 +158,7 @@ impl TurnTimer {
             healer_retries,
             compaction_fired,
             ended_with_error,
+            usage: TokenUsage::default(),
             timestamp: Local::now().to_rfc3339(),
         }
     }
@@ -169,6 +181,11 @@ mod tests {
             healer_retries: 1,
             compaction_fired: true,
             ended_with_error: false,
+            usage: TokenUsage {
+                input: 100,
+                output: 10,
+                cached: 0,
+            },
             timestamp: "2026-06-01T00:00:00Z".to_string(),
         });
 
@@ -181,6 +198,11 @@ mod tests {
             healer_retries: 0,
             compaction_fired: false,
             ended_with_error: true,
+            usage: TokenUsage {
+                input: 100,
+                output: 10,
+                cached: 0,
+            },
             timestamp: "2026-06-01T00:01:00Z".to_string(),
         });
 
@@ -195,5 +217,6 @@ mod tests {
         assert_eq!(summary.compaction_rate_per_10, 5.0);
         // 1 error out of 2 turns = 0.5 error rate
         assert_eq!(summary.error_rate, 0.5);
+        assert_eq!(summary.total_usage.input, 200);
     }
 }

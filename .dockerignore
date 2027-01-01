@@ -1,0 +1,11 @@
+target
+.git
+.github
+.hf_cache
+.fastembed_cache
+.env
+.env.*
+.helix
+wasm_jail
+docs
+evals

@@ -1,6 +1,5 @@
 use crate::config;
 use crate::core::context;
-use crate::memory::skills;
 use crate::model;
 use crate::model::registry as model_registry;
 use crate::tools;
@@ -21,203 +20,96 @@ pub fn is_auto_approve() -> bool {
     AUTO_APPROVE.load(Ordering::SeqCst)
 }
 
-pub fn print_banner(
-    config: &config::AppConfig,
-    session_id: &str,
-    memory_size: usize,
-    patterns_count: usize,
-    context_limit: usize,
-    registered_skills: &[String],
-    registered_mcps: &[String],
-) {
-    use comfy_table::modifiers::UTF8_ROUND_CORNERS;
-    use comfy_table::presets::UTF8_BORDERS_ONLY;
-    use comfy_table::{Attribute, Cell, CellAlignment, Color, ColumnConstraint, Table, Width};
-    use owo_colors::OwoColorize;
+static TRUST_PROJECT_MCP: AtomicBool = AtomicBool::new(false);
 
-    let logo_lines = [
-        "   ██╗  ██╗███████╗██╗     ██╗██╗  ██╗",
-        "   ██║  ██║██╔════╝██║     ██║╚██╗██╔╝",
-        "   ███████║█████╗  ██║     ██║ ╚███╔╝ ",
-        "   ██╔══██║██╔══╝  ██║     ██║ ██╔██╗ ",
-        "   ██║  ██║███████╗███████╗██║██╔╝ ██╗",
-        "   ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝╚═╝  ╚═╝",
-    ];
-
-    println!();
-    // Print logo side-by-side with retrieval tuning indicators
-    let neural_status = if patterns_count > 0 {
-        format!("{} patterns adapted", patterns_count)
-            .green()
-            .bold()
-            .to_string()
-    } else {
-        "initialized".dimmed().to_string()
-    };
-
-    let status_lines = [
-        "".to_string(),
-        format!("   ⚙️ {}", "RETRIEVAL TUNING:".bold().white()),
-        format!("    └─ Query Alignment:  {}", neural_status),
-        "".to_string(),
-        "".to_string(),
-        "".to_string(),
-    ];
-
-    for (line, status) in logo_lines.iter().zip(status_lines.iter()) {
-        println!("{}{}", line.cyan().bold(), status);
-    }
-    println!();
-
-    let provider = &config.active_provider;
-    let model = &config.active_model;
-    let ws = std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "Unknown".to_string());
-
-    let mut formatted_limit = String::new();
-    let limit_str = context_limit.to_string();
-    for (i, c) in limit_str.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            formatted_limit.push(',');
-        }
-        formatted_limit.push(c);
-    }
-    let formatted_limit: String = formatted_limit.chars().rev().collect();
-    let context_str = format!("{} tokens", formatted_limit);
-
-    let mut table = Table::new();
-    table.load_preset(UTF8_BORDERS_ONLY);
-    table.apply_modifier(UTF8_ROUND_CORNERS);
-    table.set_width(58);
-    table.set_constraints(vec![
-        ColumnConstraint::Absolute(Width::Fixed(17)),
-        ColumnConstraint::Absolute(Width::Fixed(37)),
-    ]);
-
-    // Row 1: Header
-    table.add_row(vec![
-        Cell::new("● HELIX CORE ENGINE")
-            .fg(Color::Cyan)
-            .add_attribute(Attribute::Bold),
-        Cell::new("STATUS: ONLINE")
-            .fg(Color::Green)
-            .add_attribute(Attribute::Bold)
-            .set_alignment(CellAlignment::Right),
-    ]);
-
-    // Row 2: Separator
-    table.add_row(vec![
-        Cell::new("─────────────────").fg(Color::DarkGrey),
-        Cell::new("─────────────────────────────────────").fg(Color::DarkGrey),
-    ]);
-
-    // Row 3, 4, 5: Provider, Model, Context Limit, Workspace
-    table.add_row(vec![
-        Cell::new("PROVIDER")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(provider).fg(Color::White),
-    ]);
-    table.add_row(vec![
-        Cell::new("MODEL")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(model).fg(Color::White),
-    ]);
-    table.add_row(vec![
-        Cell::new("CONTEXT LIMIT")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&context_str)
-            .fg(Color::Cyan)
-            .add_attribute(Attribute::Bold),
-    ]);
-    table.add_row(vec![
-        Cell::new("WORKSPACE")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&ws).fg(Color::White),
-    ]);
-
-    // Row 6: Separator
-    table.add_row(vec![
-        Cell::new("─────────────────").fg(Color::DarkGrey),
-        Cell::new("─────────────────────────────────────").fg(Color::DarkGrey),
-    ]);
-
-    // Row 7, 8, 9: Session ID, Memory Size, Sona State
-    table.add_row(vec![
-        Cell::new("SESSION ID")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(session_id).fg(Color::White),
-    ]);
-    let mem_str = format!("{} documents", memory_size);
-    table.add_row(vec![
-        Cell::new("MEMORY SIZE")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&mem_str).fg(Color::White),
-    ]);
-    let sona_str = format!("{} patterns learned", patterns_count);
-    table.add_row(vec![
-        Cell::new("SONA STATE")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&sona_str).fg(Color::White),
-    ]);
-
-    let skills_str = if registered_skills.is_empty() {
-        "none registered".to_string()
-    } else {
-        format!(
-            "{} available ({})",
-            registered_skills.len(),
-            registered_skills.join(", ")
-        )
-    };
-    table.add_row(vec![
-        Cell::new("REGISTERED SKILLS")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&skills_str).fg(Color::White),
-    ]);
-
-    let mcps_str = if registered_mcps.is_empty() {
-        "none registered".to_string()
-    } else {
-        format!(
-            "{} available ({})",
-            registered_mcps.len(),
-            registered_mcps.join(", ")
-        )
-    };
-    table.add_row(vec![
-        Cell::new("REGISTERED MCPS")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&mcps_str).fg(Color::White),
-    ]);
-
-    // Row 10: Separator
-    table.add_row(vec![
-        Cell::new("─────────────────").fg(Color::DarkGrey),
-        Cell::new("─────────────────────────────────────").fg(Color::DarkGrey),
-    ]);
-
-    // Row 11: Help
-    table.add_row(vec![
-        Cell::new("💡").set_alignment(CellAlignment::Center),
-        Cell::new("Model will dynamically load tools & skills on its own\nand unload them once the target is achieved.").fg(Color::Cyan),
-    ]);
-
-    println!("{table}");
+/// Use this project's `mcp_config.json` without asking (`--trust-project-mcp`).
+pub fn trust_project_mcp() {
+    TRUST_PROJECT_MCP.store(true, Ordering::SeqCst);
 }
 
-pub fn build_system_prompt(base: &str, skill_reg: &skills::SkillRegistry) -> String {
-    let skills_suffix = skill_reg.load_skills_prompt().unwrap_or_default();
-    format!("{}{}", base, skills_suffix)
+pub fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Whether approval prompts are skipped. This must be an explicit choice by the user: a missing
+/// terminal is not consent.
+pub fn is_autonomous() -> bool {
+    is_auto_approve() || env_flag("HELIX_YES") || env_flag("NON_INTERACTIVE")
+}
+
+pub fn print_banner(
+    config: &config::AppConfig,
+    memory_size: usize,
+    context_limit: usize,
+    skills: &[String],
+    mcp_tools: &[String],
+) {
+    use owo_colors::OwoColorize;
+
+    let logo = [
+        "██╗  ██╗███████╗██╗     ██╗██╗  ██╗",
+        "██║  ██║██╔════╝██║     ██║╚██╗██╔╝",
+        "███████║█████╗  ██║     ██║ ╚███╔╝ ",
+        "██╔══██║██╔══╝  ██║     ██║ ██╔██╗ ",
+        "██║  ██║███████╗███████╗██║██╔╝ ██╗",
+        "╚═╝  ╚═╝╚══════╝╚══════╝╚═╝╚═╝  ╚═╝",
+    ];
+
+    let mut workspace = std::env::current_dir().map_or_else(
+        |_| "unknown".to_string(),
+        |dir| dir.to_string_lossy().into_owned(),
+    );
+    if let Some(home) = directories::BaseDirs::new()
+        && let Some(rest) = workspace.strip_prefix(&*home.home_dir().to_string_lossy())
+    {
+        workspace = format!("~{rest}");
+    }
+    let mut extras = Vec::new();
+    for (count, what) in [
+        (memory_size, "memories"),
+        (skills.len(), "skills"),
+        (mcp_tools.len(), "MCP tools"),
+    ] {
+        if count > 0 {
+            extras.push(format!("{count} {what}"));
+        }
+    }
+    let commands = match config.sandbox_mode {
+        crate::tools::sandbox::SandboxMode::Local if crate::tools::confine::is_active() => {
+            "run on this machine, write only in the workspace".to_string()
+        }
+        crate::tools::sandbox::SandboxMode::Local => "run on this machine".to_string(),
+        mode => format!("{mode:?} sandbox").to_lowercase(),
+    };
+    let mut facts = vec![
+        (
+            "model",
+            format!("{} ({})", config.active_model, config.active_provider),
+        ),
+        ("workspace", workspace),
+        ("context", format!("{}k tokens", context_limit / 1000)),
+        ("commands", commands),
+    ];
+    if !extras.is_empty() {
+        facts.push(("loaded", extras.join(" · ")));
+    }
+
+    let width = console::Term::stdout()
+        .size_checked()
+        .map_or(80, |(_, columns)| columns as usize);
+    println!();
+    for (i, line) in logo.iter().enumerate() {
+        let fact = facts.get(i).map_or(String::new(), |(name, value)| {
+            let room = width.saturating_sub(52);
+            let value = console::truncate_str(value, room, "…").into_owned();
+            format!("{} {value}", format!("{name:<10}").dimmed())
+        });
+        println!("  {}   {fact}", line.cyan().bold());
+    }
+    println!(
+        "\n  {}",
+        "@ to mention files · / for commands · Alt+Enter for a new line · Esc to stop".dimmed()
+    );
 }
 
 pub fn build_tool_registry(
@@ -232,36 +124,94 @@ pub fn build_tool_registry(
     registry.register(builtins::WriteFileTool::new(sandbox.clone()));
     registry.register(builtins::StrReplaceTool::new(sandbox.clone()));
     registry.register(builtins::ListDirTool::new(sandbox.clone()));
+    registry.register(tools::search::GrepTool::new(sandbox.clone()));
+    registry.register(tools::search::GlobTool::new(sandbox.clone()));
     registry.register(builtins::WasmExecuteTool::new(sandbox.clone()));
+    registry.register(tools::monty::MontyPythonTool::new(sandbox.clone()));
     registry.register(builtins::WebFetchTool::new());
     registry.register(builtins::WebSearchTool::new());
     registry.register(builtins::AddSkillTool::new(skills_dir));
-    registry.register(tools::workflow::WorkflowTool::new(config, sandbox));
+    registry.register(tools::swarm::SwarmTool::new(config, sandbox));
     registry
 }
 
+/// Start configured MCP servers.
+///
+/// A project's own `mcp_config.json` runs commands chosen by whoever wrote the repository, so it
+/// is only used once the user has approved its exact contents. Until then the user-level
+/// configuration applies.
 pub async fn init_mcp_tools() -> Result<(mcp::McpRegistry, Vec<mcp::McpWrappedTool>)> {
-    let mut mcp_registry = mcp::McpRegistry::new();
-    let mcp_config_path = std::path::Path::new("mcp_config.json");
-    let user_mcp_config_path = config::get_config_dir()?.join("mcp_config.json");
-    let active_mcp_path = if mcp_config_path.exists() {
-        mcp_config_path
-    } else {
-        &user_mcp_config_path
-    };
+    let project_path = std::path::Path::new("mcp_config.json");
+    let user_path = config::get_config_dir()?.join("mcp_config.json");
 
-    let mut mcp_tools = Vec::new();
-    if active_mcp_path.exists() {
-        match mcp_registry.load_and_initialize(active_mcp_path).await {
-            Ok(tools) => {
-                mcp_tools = tools;
-            }
-            Err(e) => {
-                eprintln!("⚠️  [MCP] Error loading MCP configuration: {}", e);
-            }
+    let content = match std::fs::read_to_string(project_path) {
+        Ok(content) if project_mcp_is_trusted(project_path, &content) => Some(content),
+        _ => std::fs::read_to_string(&user_path).ok(),
+    };
+    let mut registry = mcp::McpRegistry::new();
+    let mut tools = Vec::new();
+    if let Some(content) = content {
+        match registry.initialize(&content).await {
+            Ok(found) => tools = found,
+            Err(e) => eprintln!("⚠️  [MCP] Error loading MCP configuration: {}", e),
         }
     }
-    Ok((mcp_registry, mcp_tools))
+    Ok((registry, tools))
+}
+
+fn project_mcp_is_trusted(path: &std::path::Path, content: &str) -> bool {
+    use std::collections::BTreeMap;
+    use std::io::IsTerminal;
+
+    if TRUST_PROJECT_MCP.load(Ordering::SeqCst) || env_flag("HELIX_TRUST_PROJECT_MCP") {
+        return true;
+    }
+    let (Ok(path), Ok(state_dir)) = (path.canonicalize(), config::get_state_dir()) else {
+        return false;
+    };
+    let key = path.to_string_lossy().into_owned();
+    let store = state_dir.join("trusted_mcp.json");
+    let mut trusted: BTreeMap<String, String> = std::fs::read_to_string(&store)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if trusted.get(&key).is_some_and(|c| c == content) {
+        return true;
+    }
+
+    let commands = match serde_json::from_str::<mcp::McpConfig>(content) {
+        Ok(cfg) => cfg
+            .mcp_servers
+            .iter()
+            .map(|(name, s)| format!("  {name}: {} {}", s.command, s.args.join(" ")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => {
+            eprintln!("⚠️  [MCP] Ignoring invalid {}: {}", path.display(), e);
+            return false;
+        }
+    };
+    if !std::io::stdin().is_terminal() {
+        eprintln!(
+            "⚠️  [MCP] Ignoring untrusted {}. Approve it once in an interactive session, or pass --trust-project-mcp.",
+            path.display()
+        );
+        return false;
+    }
+    println!("\n⚠️  This project wants to start MCP servers by running:\n{commands}");
+    let approved = dialoguer::Confirm::new()
+        .with_prompt("Trust this project's mcp_config.json? (asked again if it changes)")
+        .default(false)
+        .interact()
+        .unwrap_or(false);
+    if approved {
+        trusted.insert(key, content.to_string());
+        if let Ok(json) = serde_json::to_string_pretty(&trusted) {
+            let _ = config::create_private_dir(&state_dir);
+            let _ = config::write_private(&store, json.as_bytes());
+        }
+    }
+    approved
 }
 
 pub fn build_model(config: &config::AppConfig) -> Box<dyn model::ModelAdapter> {
@@ -314,41 +264,11 @@ pub fn count_omitted_turns(messages: &[serde_json::Value]) -> usize {
     total
 }
 
-pub fn load_sona_state(data_dir: &std::path::Path, sona: &ruvector_sona::SonaEngine) {
-    let state_path = data_dir.join("sona_state.json");
-    if state_path.exists()
-        && let Ok(json) = std::fs::read_to_string(&state_path)
-    {
-        let _ = sona.coordinator().load_state(&json);
-    }
-    let weights_path = data_dir.join("sona_weights.json");
-    if weights_path.exists()
-        && let Ok(json) = std::fs::read_to_string(&weights_path)
-        && let Ok((down, up)) = serde_json::from_str::<(Vec<f32>, Vec<f32>)>(&json)
-    {
-        let _ = sona.coordinator().restore_micro_lora_weights(down, up);
-    }
-}
-
-pub fn save_sona_state(data_dir: &std::path::Path, sona: &ruvector_sona::SonaEngine) {
-    let state_path = data_dir.join("sona_state.json");
-    let json_state = sona.coordinator().serialize_state();
-    let _ = std::fs::write(state_path, json_state);
-
-    let weights_path = data_dir.join("sona_weights.json");
-    let weights = sona.coordinator().get_micro_lora_weights();
-    if let Ok(json_weights) = serde_json::to_string(&weights) {
-        let _ = std::fs::write(weights_path, json_weights);
-    }
-}
-
 pub fn print_status_card(
     session_id: &str,
     model_name: &str,
     memory_size: usize,
-    sona: Option<&ruvector_sona::SonaEngine>,
     active_skills: &[String],
-    full_diagnostics: bool,
 ) {
     use comfy_table::modifiers::UTF8_ROUND_CORNERS;
     use comfy_table::presets::UTF8_BORDERS_ONLY;
@@ -397,17 +317,6 @@ pub fn print_status_card(
             .add_attribute(Attribute::Bold),
         Cell::new(&mem_str).fg(Color::White),
     ]);
-    let patterns_count = sona
-        .as_ref()
-        .map(|s| s.stats().patterns_stored)
-        .unwrap_or(0);
-    let sona_str = format!("{} patterns learned", patterns_count);
-    table.add_row(vec![
-        Cell::new("SONA State")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&sona_str).fg(Color::White),
-    ]);
     let skills_str = if active_skills.is_empty() {
         "none loaded".to_string()
     } else {
@@ -440,64 +349,17 @@ pub fn print_status_card(
             .add_attribute(Attribute::Bold),
         Cell::new(tele_text).fg(tele_color),
     ]);
-
-    if full_diagnostics {
-        // Row 7: Separator
-        table.add_row(vec![
-            Cell::new("──────────────────").fg(Color::DarkGrey),
-            Cell::new("────────────────────────────────────────").fg(Color::DarkGrey),
-        ]);
-
-        // Row 8: Section Header
-        table.add_row(vec![
-            Cell::new("OPTIMIZATION & RETRIEVAL TUNING DIAGNOSTICS")
-                .fg(Color::Cyan)
-                .add_attribute(Attribute::Bold),
-            Cell::new(""),
-        ]);
-
-        // Row 9: Separator
-        table.add_row(vec![
-            Cell::new("──────────────────").fg(Color::DarkGrey),
-            Cell::new("────────────────────────────────────────").fg(Color::DarkGrey),
-        ]);
-
-        let ewc_tasks = sona.as_ref().map(|s| s.stats().ewc_tasks).unwrap_or(0);
-        let buf_rate = sona
-            .as_ref()
-            .map(|s| s.stats().buffer_success_rate * 100.0)
-            .unwrap_or(0.0);
-        let consolidation = format!("{} tasks, {:.1}% buffer success", ewc_tasks, buf_rate);
-        table.add_row(vec![
-            Cell::new("Consolidation")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&consolidation).fg(Color::White),
-        ]);
-
-        let lambda = sona.as_ref().map(|s| s.config().ewc_lambda).unwrap_or(0.0);
-        let lambda_str = format!("{:.1}", lambda);
-        table.add_row(vec![
-            Cell::new("EWC Lambda")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&lambda_str).fg(Color::White),
-        ]);
-
-        let micro_rank = sona
-            .as_ref()
-            .map(|s| s.config().micro_lora_rank)
-            .unwrap_or(0);
-        let micro_dim = sona.as_ref().map(|s| s.config().hidden_dim).unwrap_or(0);
-        let micro_params = micro_dim * micro_rank * 2;
-        let micro_status = format!("Rank {}, {} active params", micro_rank, micro_params);
-        table.add_row(vec![
-            Cell::new("Micro-LoRA")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&micro_status).fg(Color::White),
-        ]);
-    }
+    let (exec_text, exec_color) = if is_autonomous() {
+        ("Autonomous (auto-approve ON)", Color::Yellow)
+    } else {
+        ("Interactive (confirm actions)", Color::Green)
+    };
+    table.add_row(vec![
+        Cell::new("Execution Mode")
+            .fg(Color::DarkGrey)
+            .add_attribute(Attribute::Bold),
+        Cell::new(exec_text).fg(exec_color),
+    ]);
 
     println!("{table}");
 }
@@ -632,96 +494,143 @@ fn redact_secrets(input: &str) -> String {
     out
 }
 
-pub fn confirm_agent_action(
-    tool_name: &str,
-    description: &str,
-    details: Option<&str>,
-) -> Result<bool> {
-    use std::io::IsTerminal;
-    if is_auto_approve()
-        || !std::io::stdin().is_terminal()
-        || std::env::var("HELIX_YES")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false)
-        || std::env::var("NON_INTERACTIVE")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false)
-    {
-        return Ok(true);
-    }
+/// Answer to an approval prompt.
+pub enum Approval {
+    Once,
+    Session,
+    /// With what the user wants instead, if they said so.
+    No(Option<String>),
+}
 
-    use comfy_table::modifiers::UTF8_ROUND_CORNERS;
-    use comfy_table::presets::UTF8_BORDERS_ONLY;
-    use comfy_table::{Attribute, Cell, Color, ColumnConstraint, Table, Width};
+/// Wait for one of `keys`. Escape and Ctrl+C count as `n`.
+fn read_choice(keys: &[char]) -> Result<char> {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
+    use std::io::Write;
+
+    std::io::stdout().flush()?;
+    crossterm::terminal::enable_raw_mode()?;
+    let answer = (|| -> Result<char> {
+        // Whatever was typed before the question appeared is not an answer to it.
+        while poll(std::time::Duration::ZERO)? {
+            read()?;
+        }
+        // Someone who is typing a message when the question appears is not answering it either.
+        // Wait for a pause before taking a key as the answer.
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(700);
+        let mut typing = super::steer::last_key();
+        loop {
+            let Event::Key(key) = read()? else { continue };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            if typing.is_some_and(|last| last.elapsed() < PAUSE) {
+                typing = Some(std::time::Instant::now());
+                continue;
+            }
+            match key.code {
+                KeyCode::Esc => return Ok('n'),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok('n');
+                }
+                KeyCode::Char(c) if keys.contains(&c.to_ascii_lowercase()) => {
+                    return Ok(c.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+    })();
+    crossterm::terminal::disable_raw_mode()?;
+    answer
+}
+
+/// `y yes · n no`, with the keys highlighted.
+fn choices(items: &[(&str, &str)]) -> String {
     use console::style;
-    use dialoguer::Confirm;
+    let items: Vec<String> = items
+        .iter()
+        .map(|(key, meaning)| format!("{} {meaning}", style(key).cyan().bold()))
+        .collect();
+    items.join(&style("  ·  ").dim().to_string())
+}
 
-    // Fit table to terminal: label col is fixed 18, value col fills rest.
-    // Outer borders + padding cost ~6 chars, so subtract that from usable width.
-    let term_cols = console::Term::stdout()
+/// Ask once per session whether Helix may run a check by itself.
+pub fn prompt_for_check(cmd: &str, purpose: &str) -> Result<bool> {
+    use console::style;
+    let _quiet = crate::tools::scope::PromptGuard::new();
+    println!("\n  {} {purpose}:", style("?").yellow().bold());
+    println!("    {}", style(cmd).cyan());
+    print!(
+        "  {} ",
+        choices(&[("y", "yes, in this session"), ("n", "no")])
+    );
+    let agreed = read_choice(&['y', 'n'])? == 'y';
+    println!("{}", style(if agreed { "→ yes" } else { "→ no" }).bold());
+    Ok(agreed)
+}
+
+/// Show what a tool wants to do and ask. `session_label` describes what "always" would cover.
+pub fn prompt_for_approval(
+    request: &crate::tools::policy::ApprovalRequest,
+    session_label: &str,
+) -> Result<Approval> {
+    use console::style;
+    let _quiet = crate::tools::scope::PromptGuard::new();
+    let width = console::Term::stdout()
         .size_checked()
-        .map(|(_, c)| c as usize)
-        .unwrap_or(80);
-    let table_width = term_cols.min(100); // cap at 100 for readability
-    let label_col: u16 = 18;
-    let value_col = (table_width.saturating_sub(label_col as usize + 6)) as u16;
+        .map_or(80, |(_, columns)| columns as usize)
+        .clamp(40, 120)
+        - 6;
 
+    let summary = match crate::tools::scope::TurnScope::current().agent() {
+        Some(agent) => format!("[agent {agent}] {}", request.summary),
+        None => request.summary.clone(),
+    };
     println!();
-    let mut table = Table::new();
-    table.load_preset(UTF8_BORDERS_ONLY);
-    table.apply_modifier(UTF8_ROUND_CORNERS);
-    table.set_width(table_width as u16);
-    table.set_constraints(vec![
-        ColumnConstraint::Absolute(Width::Fixed(label_col)),
-        ColumnConstraint::Absolute(Width::Fixed(value_col)),
-    ]);
-
-    // Header row
-    let header_title = format!("⚠️   AGENT REQUEST: {}", tool_name.to_uppercase());
-    table.add_row(vec![
-        Cell::new(&header_title)
-            .fg(Color::Yellow)
-            .add_attribute(Attribute::Bold),
-        Cell::new("PENDING USER APPROVAL")
-            .fg(Color::DarkYellow)
-            .add_attribute(Attribute::Bold)
-            .set_alignment(comfy_table::CellAlignment::Right),
-    ]);
-
-    let div_label: String = "─".repeat(label_col as usize);
-    let div_value: String = "─".repeat(value_col as usize);
-    table.add_row(vec![
-        Cell::new(&div_label).fg(Color::DarkGrey),
-        Cell::new(&div_value).fg(Color::DarkGrey),
-    ]);
-
-    let wrapped_desc = wrap_text(description, value_col as usize).join("\n");
-    table.add_row(vec![
-        Cell::new("Action Details")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&wrapped_desc).fg(Color::White),
-    ]);
-
-    if let Some(det) = details {
-        let redacted = redact_secrets(det);
-        let wrapped_det = wrap_text(&redacted, value_col as usize).join("\n");
-        table.add_row(vec![
-            Cell::new("Target/Payload")
-                .fg(Color::DarkGrey)
-                .add_attribute(Attribute::Bold),
-            Cell::new(&wrapped_det).fg(Color::Cyan),
-        ]);
+    for (i, line) in wrap_text(&summary, width).iter().enumerate() {
+        let mark = if i == 0 { "?" } else { " " };
+        println!("  {} {}", style(mark).yellow().bold(), style(line).bold());
     }
-
-    println!("{table}");
-
-    let allowed = Confirm::new()
-        .with_prompt(style("Authorize action?").bold().to_string())
-        .default(false)
-        .interact()?;
-
-    Ok(allowed)
+    if let Some(details) = &request.details {
+        for line in wrap_text(&redact_secrets(details), width) {
+            // File contents must not be able to move the cursor or change colors.
+            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+            let shown = match line.chars().next() {
+                Some('+') => style(line).green(),
+                Some('-') => style(line).red(),
+                Some('@') => style(line).dim(),
+                _ => style(line).cyan(),
+            };
+            println!("    {shown}");
+        }
+    }
+    let always = format!("yes {session_label} in this session");
+    println!(
+        "  {} ",
+        choices(&[
+            ("y", "yes"),
+            ("a", always.as_str()),
+            ("n", "no, or say what to do instead"),
+        ])
+    );
+    let answer = match read_choice(&['y', 'a', 'n'])? {
+        'y' => Approval::Once,
+        'a' => Approval::Session,
+        _ => {
+            let instead: String = dialoguer::Input::new()
+                .with_prompt("  What should Helix do instead? (Enter to just stop)")
+                .allow_empty(true)
+                .interact_text()
+                .unwrap_or_default();
+            let instead = instead.trim().to_string();
+            Approval::No((!instead.is_empty()).then_some(instead))
+        }
+    };
+    match answer {
+        Approval::Once => println!("  {}", style("→ yes").bold()),
+        Approval::Session => println!("  {}", style(format!("→ {always}")).bold()),
+        Approval::No(_) => {}
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]

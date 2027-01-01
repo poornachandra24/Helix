@@ -9,14 +9,10 @@ Rather than overloading the baseline system prompt or requiring manual copy-past
 ## How It Works
 
 1. **Active Folder Scan**: On startup, Helix scans the `skills/` subdirectory within its data directory (e.g., `~/.local/share/helix/skills/` on Linux, `~/Library/Application Support/com.helix.helix/skills/` on macOS, or `%USERPROFILE%\AppData\Roaming\helix\helix\data\skills\` on Windows).
-2. **Dynamic Compilation**: Helix filters for files with `.md` or `.txt` extensions, reads their contents, and formats them into distinct modular sections.
-3. **System Prompt Injection**: If skills are present, Helix automatically appends them to the base system prompt under the header:
-   ```text
-   You have the following domain-specific skills available:
-   
-   --- Skill: [filename] ---
-   [File Content]
-   ```
+2. **On Demand**: The model sees the available skills through the `list_available_tools_and_skills` tool and loads one with `load_tool_or_skill` when a task calls for it. Unused skills cost no context.
+3. **While Loaded**: The skill's text is sent along with every model call until it is unloaded. It is not stored in the conversation.
+
+For rules that should always apply to a project, use an `AGENTS.md` file instead.
 
 ---
 
@@ -30,7 +26,7 @@ To add a new skill to Helix:
    Always use standard library error types instead of custom error enums when writing small CLI helpers.
    Avoid importing external macro crates unless explicitly requested.
    ```
-3. Run or restart the Helix shell. The new guidelines will be dynamically injected into the model's system context.
+3. Run or restart the Helix shell. The new skill is then available to load.
 
 ---
 

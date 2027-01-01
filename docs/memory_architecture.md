@@ -22,7 +22,7 @@ Helix structures its intelligence and grounding layers around three distinct for
 ```mermaid
 graph TD
     subgraph Procedural Knowledge
-        SC[Self-Correction Loop] --> SP[Scratchpad: .helix_scratchpad.md]
+        SC[Failed Tool Call] --> SP[Self-Correction Advice]
         SP --> ToolExec[Sandboxed Tool Execution]
     end
 
@@ -34,14 +34,14 @@ graph TD
         PMR --> SQLite[SQLite Metadata Index]
         PMR --> TVec[turbovec Vector Store]
         SQLite & TVec --> Retrieval[Hybrid BM25 + Vector Search]
-        Retrieval --> SystemPrompt[Context Injection in Next Session]
+        Retrieval --> UserMessage[Added to the Next User Message]
     end
 ```
 
 ### 2.1 Procedural Knowledge (Execution & Correction)
 Procedural knowledge governs *how* the agent interacts with the workspace and rectifies execution errors in real-time.
-*   **Self-Correction & Planning**: Driven by the intermediate planning and correction loop in `engine.rs`. When a tool execution fails, the engine analyzes the failure to determine the **Current State**, **Target State**, and the **Gap/Strategy** to resolve it.
-*   **Dynamic Grounding**: This planning state is written to the local `.helix_scratchpad.md` workspace file, which is fed back into the LLM system prompt at each step. This keeps the agent's execution model grounded and prevents looping or repetitive errors during the turn.
+*   **Self-Correction**: When a tool call fails, a short extra model call explains why and what to do differently.
+*   **Grounding**: The advice is added to the conversation, so the following steps can use it. Nothing is written to the workspace.
 
 ### 2.2 Episodic Knowledge (Session Summarization)
 Episodic knowledge captures the *history of interactions* as distinct episodes of work.
@@ -50,8 +50,8 @@ Episodic knowledge captures the *history of interactions* as distinct episodes o
 
 ### 2.3 Long-Term Knowledge (Recall & Application)
 Long-term knowledge provides *retrospective continuity* across multiple programming sessions.
-*   **Vectorization & Indexing**: The episodic post-mortem summaries are saved as physical files under `<data_dir>/memory/sessions/` and indexed using `fastembed-rs` embeddings (384 dimensions) into the `turbovec` index and SQLite metadata database.
-*   **Hybrid Context Retrieval**: When starting a subsequent session in the same workspace, Helix queries the long-term store using Reciprocal Rank Fusion (RRF) combining semantic vector queries with lexical BM25 search. The retrieved reflection summaries are injected directly into the LLM's system prompt, allowing the agent to inherit previous learnings, avoid repeating past troubleshooting steps, and build directly on top of past accomplishments.
+*   **Vectorization & Indexing**: The episodic post-mortem summaries are saved as physical files under `<state_dir>/memory/sessions/` and indexed using `fastembed-rs` embeddings (384 dimensions) into the `turbovec` index and SQLite metadata database.
+*   **Hybrid Context Retrieval**: When starting a subsequent session in the same workspace, Helix queries the long-term store using Reciprocal Rank Fusion (RRF) combining semantic vector queries with lexical BM25 search. The retrieved reflection summaries are added to the user's message as notes that may be outdated, allowing the agent to inherit previous learnings, avoid repeating past troubleshooting steps, and build directly on top of past accomplishments.
 
 ---
 
@@ -79,7 +79,7 @@ graph TD
     subgraph Insertion Phase
         NewText[New Text Snippet] --> InsertSQLite[Insert metadata row in SQLite]
         InsertSQLite --> NewID[Retrieve generated row ID]
-        NewText --> EmbedModelInsert[fastembed: BAAI/bge-small-en-v1.5]
+        NewID -.->|at the next search| EmbedModelInsert[fastembed: BAAI/bge-small-en-v1.5]
         EmbedModelInsert --> Vector[384 float vector]
         Vector & NewID --> AddIndex[turbovec: add_with_ids]
         AddIndex --> Persist[Serialize index to .tvim]
@@ -97,7 +97,6 @@ sequenceDiagram
     autonumber
     actor User as User / REPL
     participant Engine as src/core/engine.rs (Engine)
-    participant Scratchpad as .helix_scratchpad.md
     participant Memory as src/memory/mod.rs (HelixMemoryEngine)
     participant BGE as fastembed-rs (BGE-small-en ONNX)
     participant TVec as turbovec (4-bit TurboQuant Index)
@@ -133,94 +132,78 @@ sequenceDiagram
     deactivate Memory
 
     Note over User, LLM: TURN EXECUTION & ACTIVE GROUNDING
-    alt Query is Complex
-        Engine->>Scratchpad: Read active plan/goals
-        Scratchpad-->>Engine: Plan context
-    end
-    Engine->>Engine: Enrich LLM system prompt (History + Memories + Scratchpad)
+    Engine->>Engine: Add memories to the user message
     Engine->>LLM: Stream prompt / request action
     LLM-->>Engine: Content Stream / Tool Call Delta
     
     alt Tool Execution Failure (Self-Correction)
         Note over Engine: Intercept error before next step
-        Engine->>LLM: Reflection Prompt (Current/Target State, Gap/Strategy)
-        LLM-->>Engine: JSON Reflection Object
-        Engine->>Scratchpad: Write updated plan to .helix_scratchpad.md
-        Engine->>User: Stream cyan "▼ Thinking Process" telemetry
+        Engine->>LLM: Reflection Prompt (recent steps and errors)
+        LLM-->>Engine: Short advice
+        Engine->>Engine: Add advice to the conversation
+        Engine->>User: Show advice
     end
 
     Note over User, LLM: SESSION EXIT / EPISODIC CONSOLIDATION
     User->>Engine: Exit Command (/exit or /clear)
     Engine->>LLM: Call post-mortem prompt with entire session transcript
     LLM-->>Engine: Structured Markdown Session Reflection Summary
-    Engine->>User: Save summary to <data_dir>/memory/sessions/
+    Engine->>User: Save summary to <state_dir>/memory/sessions/
     
     %% Long-term persistence
     Engine->>Memory: insert(summary_text, workspace_path)
     activate Memory
     Memory->>SQLite: Insert metadata & index in FTS5 table
     SQLite-->>Memory: row_id
-    Memory->>BGE: embed(summary_text)
-    BGE-->>Memory: embedding vector
-    Memory->>TVec: add_with_ids(vector, row_id)
-    Memory->>Memory: Persist turbovec index (.tvim) & SQLite DB (.db) to disk
     Memory-->>Engine: Ok(())
+    Note over Memory,TVec: The next search embeds the text and adds it to the turbovec index
     deactivate Memory
     deactivate Engine
 ```
 
 ---
 
-## 4. In-Memory Embedding Cache & Deduplication
+## 5. In-Memory Embedding Cache & Deduplication
 
-In agent loop turns, semantic retrieval is invoked alongside neural query trajectory initialization (e.g. SONA alignment). In unoptimized setups, the exact same user query string is passed to `fastembed-rs` multiple times per turn, each triggering an ONNX neural inference evaluation taking ~1.5s.
+The same text can be embedded several times in a session, and each ONNX evaluation takes up to ~1.5s.
 
 `HelixMemoryEngine` incorporates an internal memory embedding cache:
 *   **Bounded Cache**: Maintains an in-memory `HashMap<String, Vec<f32>>` bounded to 512 entries.
-*   **Zero-Cost Deduplication**: The first invocation in `run_turn` evaluates the ONNX model and populates the cache. Subsequent semantic lookups within the same turn (e.g. in `search()`) or across repeated prompts hit the cache in **0.001 ms**.
-*   **Turn Latency Reduction**: Eliminates ~1.5 seconds of redundant neural inference per turn.
+*   **Deduplication**: Repeated queries hit the cache in **0.001 ms**.
 
 ---
 
-## 5. Memory Footprint and Resource Verification
+## 6. Memory Footprint
 
-Helix is optimized to maintain a highly compact memory profile suitable for resource-constrained environments (such as a 256 MiB container limit).
+Measured with the release build on Linux x86_64 (8 cores), as resident memory (RSS) of an interactive session:
 
-### 📊 Resource Baseline and Scaling Profile
-
-| Component | Approx. Memory (RSS) | Description / Impact |
+| Situation | Before 0.7.0 | 0.7.0 |
 |---|---|---|
-| **Static Binary & Runtime** | ~5–9 MiB | Compiled release executable and mapped system libraries (`libc`, `libpthread`). |
-| **ONNX Runtime Engine** | ~15–20 MiB | Shared libraries and thread-pool execution structures. |
-| **FastEmbed (BGE-small-v1.5)** | ~45–50 MiB | ONNX weights mapped into physical memory. |
-| **Active Runtime Engine (RSS)** | **~227 MiB** | Measured resident set size of the process on startup with 17 active threads. |
-| **Quantized Index (turbovec)** | **~3.2 MiB** per 100k vectors | 4-bit quantization reduces 384-dim float vectors to just 24 bytes each. |
-| **Metadata Cache (SQLite)** | **~0.5 MiB** per 100k rows | SQL database pages storing prompt snippets and workspace links. |
+| At the prompt | 251 MB | **59 MB** |
+| After the first turn in a new project | 257 MB | **61 MB** |
+| While the embedding model is loaded | 257 MB | 224 MB |
+| Two minutes after its last use | 257 MB | **89 MB** |
+| Loaded again after that | 257 MB | 228 MB |
+| With `HELIX_NO_MEMORY=1` | 58 MB | 59 MB |
+| Time until the prompt appears | 1.4 s | 0.4 s |
+| Size of the program | 78 MB | 61 MB |
 
-### 🔍 Thread Pool Scaling & RSS Explanation
-Upon startup, Helix initializes **17 OS threads**. This is driven by ONNX Runtime (`ort` via `fastembed-rs`) configuring its parallel tensor execution pool to match the host machine's logical core count. 
-While the raw model files on disk occupy only ~45–50 MiB, the total resident set size (VmRSS) baseline is ~227 MiB. This baseline includes:
-1. ONNX pre-allocated tensor arenas.
-2. Thread stacks (active pages).
-3. Glibc memory allocation arenas.
-4. Mapped shared object (.so) segments.
+The peak while the model loads is about 255 to 265 MB. Use `--no-memory` in containers with a 256 MB limit.
 
-### 🛠️ Empirical Verification
-To verify this memory footprint directly on a running Linux instance:
+*   **Model**: The embedding model and ONNX Runtime take about 165 MB. They are loaded on a background thread when a project with saved memories is opened or searched, and dropped after two idle minutes. New memories are saved without the model and get their vector at the next search. If the model is missing or still loading, search uses keywords only.
+*   **On disk**: One copy of the model (128 MB) in `<data_dir>/models` serves all projects. Set `FASTEMBED_CACHE_DIR` or `HF_HOME` to keep it elsewhere. Earlier versions stored a copy in `.fastembed_cache` in every project; these can be deleted.
+*   **Index**: A 384-dimensional vector takes about 200 bytes with 4-bit quantization, so 100,000 memories need roughly 20 MB.
+*   **Allocator**: glibc is told to return large blocks at once. Without that, loading the model again raised the total to 359 MB.
+
+To measure a running session:
 
 ```bash
-# Start Helix in the background, run status, and exit
-(echo "/status"; sleep 5; echo "/exit") | ./target/release/helix &
-PID=$!
-sleep 1.5
-
-# Check RSS, virtual size, and thread counts
-cat /proc/$PID/status | grep -E "VmRSS|VmSize|VmPeak|Threads"
+grep -E "VmRSS|VmHWM|Threads" /proc/$(pgrep -x helix)/status
 ```
 
 ---
 
-## 6. Lexical & Semantic Hybrid Search (BM25 + Vector)
+## 7. Lexical & Semantic Hybrid Search (BM25 + Vector)
 
 To match exact technical vocabulary (such as function names, API keys, error codes, and config tags) that dense vector embeddings might dilute, Helix implements a hybrid retrieval model:
 
@@ -230,7 +213,7 @@ To match exact technical vocabulary (such as function names, API keys, error cod
 
 ---
 
-## 7. Post-Mortem Reflective Memory
+## 8. Post-Mortem Reflective Memory
 
 Upon termination of a REPL session (via `/exit` or normal interrupt), the harness triggers an autonomous compilation pipeline:
 
@@ -244,12 +227,12 @@ graph LR
 ```
 
 - **Summarization**: The engine passes the active session history to the LLM cloud/local engine, asking it to write a structured summary highlighting the goals achieved, technical decisions made, and outstanding issues.
-- **Indexing**: The generated summary is written to `<data_dir>/memory/sessions/` and automatically embedded and indexed in SQLite and `turbovec`. Future sessions starting in the same workspace automatically inherit these key learnings.
+- **Indexing**: The generated summary is written to `<state_dir>/memory/sessions/` and automatically embedded and indexed in SQLite and `turbovec`. Summaries are redacted for secrets and only visible in the workspace they came from. Future sessions starting in the same workspace automatically inherit these key learnings.
 
-### 7.1 Long-Term Evolution & Multi-Session Dynamics (Over Time)
+### 8.1 Long-Term Evolution & Multi-Session Dynamics (Over Time)
 As you execute multiple programming sessions in a workspace, Helix's reflective memory index evolves. This provides three critical benefits over time:
 
 1.  **Context-Sparing History Preservation**: Raw, verbose session transcripts grow exponentially and would quickly saturate the LLM's context window. By condensing each session into a highly dense Markdown reflection (~500 tokens), Helix can index and recall weeks of workspace history simultaneously without exceeding active token limits.
 2.  **Mitigation of Catastrophic Forgetting**: Instead of forcing the model to remember all past actions, Helix uses vector similarity and full-text keyword indexing to perform dynamic retrieval. If you query about a module modified three weeks ago, Helix retrieves only the specific session summary where those architectural decisions were made. This ensures relevant historical context is loaded on-demand, preventing the agent from repeating previously solved mistakes.
-3.  **Active Developer Handover (Warm Starts)**: On starting any new REPL session in the workspace, the top RRF-ranked summaries are retrieved and injected directly into the LLM system prompt. This acts as a real-time handover bridge: the agent immediately knows where you left off, what decisions were finalized, and what outstanding issues require attention next, enabling an immediate warm start.
+3.  **Active Developer Handover (Warm Starts)**: On starting any new REPL session in the workspace, the top RRF-ranked summaries are retrieved and added to the conversation. This acts as a real-time handover bridge: the agent immediately knows where you left off, what decisions were finalized, and what outstanding issues require attention next, enabling an immediate warm start.
 

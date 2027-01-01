@@ -1,8 +1,8 @@
 //! # Helix
 //!
-//! Helix is a high-performance, self-optimizing autonomous AI agent harness and library built natively in Rust.
-//! Designed as an interactive workspace companion, Helix provides fine-grained control over agent execution
-//! loops, context window engineering, session persistence, and secure command execution.
+//! Helix is an open, general-purpose AI harness that you run on your own machine and can inspect.
+//! The language model is the agent; Helix is what it runs in: tools, permissions, sandboxes, context
+//! management, verification and a full record of what happened. It is also a library.
 //!
 //! ## System Architecture
 //!
@@ -10,32 +10,9 @@
 //!
 //! ## Mathematical Foundations
 //!
-//! Helix employs advanced mathematical modeling to optimize context retrieval, minimize memory footprints,
-//! and align queries to workspace realities:
+//! Semantic memory rests on two published techniques:
 //!
-//! ### 1. SONA Query Vector Projection (LoRA)
-//! At turn completion, if the execution trajectory score <span class="math-inline">S \in [0, 1]</span> is high, the query representation
-//! <span class="math-inline">q \in \mathbb{R}^d</span> is projectively adjusted using Low-Rank Adaptation (LoRA) matrices <span class="math-inline">W_A \in \mathbb{R}^{r \times d}</span>
-//! and <span class="math-inline">W_B \in \mathbb{R}^{d \times r}</span> with rank <span class="math-inline">r \ll d</span> (typically <span class="math-inline">r=8</span>). This mathematical formulation is derived from the Low-Rank Adaptation framework first proposed in the paper ["LoRA: Low-Rank Adaptation of Large Language Models" by Edward Hu et al. (Microsoft Research)](https://arxiv.org/abs/2106.09685). In Helix, we utilize low-rank updates (<span class="math-inline">W_A</span> and <span class="math-inline">W_B</span>) to projectively shift the query vector closer to the semantic centroid of files associated with high-scoring trajectories:
-//!
-//! ```math
-//! q' = q + \Delta q = q + \frac{\eta \cdot S}{r} (W_B W_A q)
-//! ```
-//!
-//! where <span class="math-inline">\eta</span> is the learning rate parameter.
-//!
-//! ### 2. Elastic Weight Consolidation (EWC++)
-//! To prevent catastrophic forgetting during sequential trajectory optimizations, parameter updates are regularized
-//! by penalizing changes to critical parameter dimensions derived from the diagonal Fisher Information Matrix <span class="math-inline">F</span>. This formulation is based on the Elastic Weight Consolidation regularization method introduced in ["Overcoming catastrophic forgetting in neural networks" by James Kirkpatrick et al. (Google DeepMind)](https://arxiv.org/abs/1612.00796). Helix uses this to regularize parameter updates on the SONA query projection matrices, preventing catastrophic forgetting of previously learned query alignments:
-//!
-//! ```math
-//! \mathcal{L}(\theta) = \mathcal{L}_T(\theta) + \sum_{i} \frac{\lambda}{2} F_i (\theta_i - \theta_{T-1,i}^{*})^2
-//! ```
-//!
-//! where <span class="math-inline">\theta_i</span> represents active weights, <span class="math-inline">\theta_{T-1,i}^{*}</span> represents optimized weights from previous turns,
-//! and <span class="math-inline">\lambda</span> controls regularization strength.
-//!
-//! ### 3. TurboQuant: Data-Oblivious Vector Quantization
+//! ### 1. TurboQuant: Data-Oblivious Vector Quantization
 //! To compress vector indices in the [turbovec](https://github.com/RyanCodrai/turbovec) vector search library (created by Ryan Codrai) by up to 16x while preserving similarity rankings, dimensions are quantized
 //! using the TurboQuant algorithm first proposed in ["TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate" by Amir Zandieh et al. (Google Research, ICLR 2026)](https://openreview.net/forum?id=V2pWwM6xK4). Unlike traditional Product Quantization (PQ) which requires a k-means training phase to build a static codebook, TurboQuant is training-free, enabling immediate vector insertion and dynamic indexing. The mathematical transformation proceeds in three steps:
 //!
@@ -53,7 +30,7 @@
 //! \langle x, y \rangle \approx \langle Q(\tilde{x}), Q(\tilde{y}) \rangle + \frac{\pi}{2 \sqrt{d}} \langle \text{sgn}(A e_x), \text{sgn}(A e_y) \rangle
 //! ```
 //!
-//! ### 4. Hybrid Search via Reciprocal Rank Fusion (RRF)
+//! ### 2. Hybrid Search via Reciprocal Rank Fusion (RRF)
 //! Lexical and semantic search scores are unified using Reciprocal Rank Fusion, avoiding scoring scale mismatches
 //! and prioritizing documents ranked highly by both models. This technique is adapted from the paper
 //! ["Reciprocal Rank Fusion out-performs Condorcet and individual algorithms" by Gordon Cormack et al. (University of Waterloo)](https://dl.acm.org/doi/10.1145/1571941.1572114):
@@ -69,13 +46,13 @@
 //!
 //! ## Core Subsystems
 //!
-//! *   **`core`**: The execution engine, responsible for coordinating tool iterations, metric collection, agent self-correction, the reflective scratchpad planning loop, and OpenTelemetry / Logfire tracing via `core::telemetry`.
+//! *   **`core`**: The execution engine, responsible for coordinating tool iterations, metric collection, context compaction, self-correction after failed tool calls, `/undo` checkpoints, and OpenTelemetry / Logfire tracing via `core::telemetry`.
 //! *   **`memory`**: The Helix Knowledge Engine, implementing a three-tier knowledge framework:
-//!     *   **Procedural Knowledge** — self-correction via `HelixScratchpad` grounding; stores current execution plan and gap-closure strategies in `.helix_scratchpad.md`.
+//!     *   **Procedural Knowledge** — advice from the self-correction step after a failed tool call, kept in the conversation.
 //!     *   **Episodic Knowledge** — session history and post-mortem LLM-generated reflection summaries written to `<data_dir>/memory/sessions/`.
 //!     *   **Long-Term Knowledge** — hybrid retrieval combining quantized semantic vector search (`turbovec` 4-bit TurboQuant, SIMD cosine similarity with in-memory ONNX embedding cache) with lexical FTS5 BM25 full-text search in SQLite, fused via Reciprocal Rank Fusion (RRF).
 //! *   **`model`**: Language model interfaces, API provider abstractions, streaming response parsing, and reasoning content extraction.
-//! *   **`tools`**: Built-in system tools (file I/O, web browsing), sandboxed execution backends (Docker, Local, metered WebAssembly/WASI via `wasmi`), multi-agent workflow orchestration, and Model Context Protocol (MCP) client capabilities.
+//! *   **`tools`**: Built-in tools (code search, file editing, shell, web), the permission policy, sandboxed execution backends (Local, git worktree, Docker, metered WebAssembly/WASI via `wasmi`), swarms of parallel subagents, and Model Context Protocol (MCP) client capabilities.
 //! *   **`config`**: Credentials, model templates, custom configuration pathways, and setup wizard logic.
 //! *   **`cli`**: Prompt input-loop, terminal-adaptive layout renderers, interactive REPL command routing, and stream telemetry display.
 //! *   **`error`**: Unified error hierarchy and healer classification metrics.
@@ -108,7 +85,7 @@
 //!
 //! *   **Token Estimation**: `tiktoken-rs` counts exact token consumption of system prompts, tool schemas, and conversation history before each request.
 //! *   **Response Headroom**: A dedicated output buffer (typically 4,096 tokens) is reserved so the model always has sufficient room to complete its chain-of-thought and tool call responses.
-//! *   **Compaction Algorithm**: When total tokens exceed `max_tokens - headroom`, the oldest turns are sent to an LLM summarization pass and replaced with a single Markdown summary block, preserving long-term context without overflowing the budget.
+//! *   **Compaction Algorithm**: When the history no longer fits, large outputs of older tool calls are shortened first. If that is not enough, the oldest messages are replaced by a model-written summary (or a mechanical digest if that call fails); the current request and latest results are always kept.
 //!
 //! See [docs/context_window_engineering.md](https://github.com/poornachandra24/Helix/blob/main/docs/context_window_engineering.md) for a detailed breakdown.
 //!
@@ -146,7 +123,7 @@
 //! Helix is built on top of many incredible open-source libraries and crates from the Rust ecosystem:
 //!
 //! *   **Semantic Indexing**: `fastembed` for local ONNX text embeddings, and [turbovec](https://github.com/RyanCodrai/turbovec) by Ryan Codrai for fast, memory-mapped vector search.
-//! *   **Self-Optimizing Neural Architecture (SONA)**: `ruvector-sona` for runtime-adaptive context query alignment.
+//! *   **Hybrid Semantic Memory**: `turbovec` quantized vectors + SQLite FTS5 lexical search + `fastembed` offline embeddings.
 //! *   **OpenTelemetry & Observability**: `opentelemetry`, `opentelemetry-otlp`, and `logfire` powering distributed tracing, structured SFT/DPO trajectory logging, and Logfire cloud dashboards.
 //! *   **Model Context Protocol (MCP)**: `rmcp` client capabilities for spawning context and tool servers.
 //! *   **WASM Sandboxing**: `wasmi` and `wasmi_wasi` for running secure, isolated WebAssembly client code.
@@ -167,7 +144,7 @@
 //! ### Mid-Term (Next 3-6 Months): Multimodal & Developer Extensibility
 //! *   **Multimodal Input Support**: *(Completed)* Supports `.png`, `.jpg`, `.jpeg`, `.gif`, and `.webp` images via `--image <PATH>`, `read_image`, and `read_file`, with OpenAI Chat Completions `image_url` and Ollama native `images` payload drivers.
 //! *   **WASM/WASI Plugin SDK**: Develop a structured SDK and manifest format allowing developers to write custom tools in Rust, C, or Go, compile them to WebAssembly, and dynamically register them in the sandbox.
-//! *   **Dynamic SLM-Based Context Compaction**: Implement smart context compression utilizing a local Small Language Model (SLM) to summarize old chat turns instead of simple turn omission.
+//! *   **Dynamic SLM-Based Context Compaction**: Use a small local model, rather than the active one, to summarize omitted turns.
 //!
 //! ### Long-Term (6+ Months): Concurrency & GPU Acceleration
 //! *   **Provider-Agnostic Heterogeneous Multi-Agent Orchestration**: Spawn concurrent, isolated child agents inside separate WASI sandboxes across heterogeneous providers (OpenAI, Anthropic, Ollama, Groq) to collaborate on sub-tasks.
@@ -187,6 +164,22 @@ extern crate blas_src;
 pub mod memory;
 pub mod model;
 pub mod tools;
+
+/// Give large blocks of memory back to the system as soon as they are freed.
+///
+/// By default glibc keeps them for reuse once a few have been freed. The embedding model is loaded
+/// and dropped repeatedly, so Helix would grow each time.
+pub fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: only sets a number inside the allocator; called before other threads start.
+        unsafe { mallopt(M_MMAP_THRESHOLD, 128 * 1024) };
+    }
+}
 
 // Compatibility shims for GLIBC 2.38 C23 string parsing functions to run
 // precompiled ONNX Runtime on older GLIBC versions (e.g. Ubuntu 22.04 with GLIBC 2.35)

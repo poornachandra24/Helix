@@ -2,15 +2,16 @@
 //!
 //! This module provides dual-store search capabilities, combining local vector searches
 //! (using 4-bit Lloyd-Max quantized indexes) with SQLite metadata storage.
-//! It handles repository indexing, file-matching retrieval, and SONA-based query alignment.
+//! It handles repository indexing and hybrid vector/FTS5 retrieval (RRF).
 
+mod embedder;
+pub mod ontology;
 pub mod skills;
 
-use fastembed::TextEmbedding;
-#[cfg(not(test))]
-use fastembed::{EmbeddingModel, InitOptions};
+use embedder::Embedder;
 use rusqlite::Connection;
 use std::path::Path;
+use std::time::Duration;
 use turbovec::IdMapIndex;
 
 #[derive(Debug, Clone)]
@@ -20,10 +21,10 @@ pub struct MemoryMatch {
     pub score: f32,
 }
 
-pub enum Embedder {
-    Real(Box<TextEmbedding>),
-    Mock,
-}
+/// How long a search waits for the embedding model before it uses keywords alone.
+const PATIENCE: Duration = Duration::from_secs(4);
+/// Memories given their vector in one search; the rest follow in later ones.
+const MAX_CATCH_UP: usize = 32;
 
 pub struct HelixMemoryEngine {
     index: IdMapIndex,
@@ -34,8 +35,8 @@ pub struct HelixMemoryEngine {
 }
 
 impl HelixMemoryEngine {
-    /// Initialize the memory store: downloads/caches the ONNX model,
-    /// sets up SQLite metadata store, and loads the turbovec index from disk if it exists.
+    /// Open the memory store: the SQLite metadata and the vector index, if there is one.
+    /// The embedding model is loaded when a search first needs it.
     pub fn new(data_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
 
@@ -52,6 +53,7 @@ impl HelixMemoryEngine {
         };
 
         let db = Connection::open(db_path)?;
+        ontology::init_schema(&db)?;
         db.execute(
             "CREATE TABLE IF NOT EXISTS memory_metadata (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,18 +103,10 @@ impl HelixMemoryEngine {
             )?;
         }
 
-        // Under test cfg, use mock to avoid downloading BGESmallENV15 model
-        #[cfg(not(test))]
-        let embedder = Embedder::Real(Box::new(TextEmbedding::try_new(
-            InitOptions::new(EmbeddingModel::BGESmallENV15).with_show_download_progress(false),
-        )?));
-        #[cfg(test)]
-        let embedder = Embedder::Mock;
-
         Ok(Self {
             index,
             db,
-            embedder,
+            embedder: Embedder::default(),
             index_path,
             embedding_cache: std::collections::HashMap::new(),
         })
@@ -127,6 +121,58 @@ impl HelixMemoryEngine {
             .unwrap_or(0) as usize
     }
 
+    /// Load the embedding model in the background if this workspace has memories to search.
+    pub fn prepare(&self, workspace_path: &str) {
+        if !self.row_ids(workspace_path).is_empty() {
+            self.embedder.prepare();
+        }
+    }
+
+    /// Memories visible in a workspace, newest first.
+    fn row_ids(&self, workspace_path: &str) -> Vec<u64> {
+        let read = || -> rusqlite::Result<Vec<u64>> {
+            self.db
+                .prepare(
+                    "SELECT id FROM memory_metadata \
+                     WHERE workspace_path = ? OR workspace_path = 'global' ORDER BY id DESC",
+                )?
+                .query_map([workspace_path], |row| Ok(row.get::<_, i64>(0)? as u64))?
+                .collect()
+        };
+        read().unwrap_or_default()
+    }
+
+    fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+        if cfg!(test) {
+            #[cfg(test)]
+            return Ok(texts.iter().map(|text| mock_embed(text)).collect());
+        }
+        self.embedder.embed(texts, PATIENCE)
+    }
+
+    /// Give memories that were saved without a vector theirs, and return the ids that have one.
+    fn catch_up(&mut self, ids: &[u64]) -> anyhow::Result<Vec<u64>> {
+        let mut added = false;
+        let missing = ids.iter().filter(|id| !self.index.contains(**id));
+        for id in missing.take(MAX_CATCH_UP).copied().collect::<Vec<_>>() {
+            let text: String = self.db.query_row(
+                "SELECT text FROM memory_metadata WHERE id = ?",
+                [id as i64],
+                |row| row.get(0),
+            )?;
+            let vector = self.embed(&[&text])?.remove(0);
+            self.index
+                .add_with_ids(&vector, &[id])
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            added = true;
+        }
+        if added {
+            self.persist()?;
+        }
+        let known = ids.iter().filter(|id| self.index.contains(**id));
+        Ok(known.copied().collect())
+    }
+
     /// Embed a single text string using fastembed (or mock deterministic embedder during test).
     /// Results are cached in memory to avoid redundant ONNX model evaluations.
     pub fn embed_text(&mut self, text: &str) -> anyhow::Result<Vec<f32>> {
@@ -134,25 +180,7 @@ impl HelixMemoryEngine {
             return Ok(cached.clone());
         }
 
-        let vector = match &mut self.embedder {
-            Embedder::Real(emb) => {
-                let embeddings = emb.embed(vec![text], None)?;
-                if embeddings.is_empty() {
-                    anyhow::bail!("Failed to generate embedding");
-                }
-                embeddings[0].clone()
-            }
-            Embedder::Mock => {
-                #[cfg(test)]
-                {
-                    mock_embed(text)
-                }
-                #[cfg(not(test))]
-                {
-                    anyhow::bail!("Mock embedder is not available in production builds");
-                }
-            }
-        };
+        let vector = self.embed(&[text])?.remove(0);
 
         if self.embedding_cache.len() >= 512 {
             self.embedding_cache.clear();
@@ -162,27 +190,18 @@ impl HelixMemoryEngine {
         Ok(vector)
     }
 
-    /// Insert a memory item: generates an embedding, stores metadata in SQLite,
-    /// and indexes the quantized vector under the generated ID.
+    /// Save a memory. It can be found by keyword at once; the next search gives it a vector, so
+    /// that saving never needs the embedding model.
     pub fn insert(
         &mut self,
         text: &str,
         file_path: Option<&str>,
         workspace_path: &str,
     ) -> anyhow::Result<()> {
-        let embedding = self.embed_text(text)?;
-
         self.db.execute(
             "INSERT INTO memory_metadata (text, file_path, workspace_path) VALUES (?, ?, ?)",
             rusqlite::params![text, file_path, workspace_path],
         )?;
-        let row_id = self.db.last_insert_rowid() as u64;
-
-        self.index
-            .add_with_ids(&embedding, &[row_id])
-            .map_err(|e| anyhow::anyhow!("{:?}", e))?;
-        self.persist()?;
-
         Ok(())
     }
 
@@ -210,7 +229,7 @@ impl HelixMemoryEngine {
     /// Retrieves memories matching the query, restricted to the active workspace.
     ///
     /// Executes a hybrid search combining:
-    /// 1. **Dense Semantic Search**: Generates vector embeddings via `fastembed` and queries `turbovec` (optionally adjusted via Sona Micro-LoRA).
+    /// 1. **Dense Semantic Search**: Generates vector embeddings via `fastembed` and queries `turbovec`.
     /// 2. **Sparse Keyword Search**: Queries a SQLite FTS5 virtual table using the native `bm25` scoring algorithm.
     ///
     /// The dense and sparse ranks are fused using the **Reciprocal Rank Fusion (RRF)** formula
@@ -218,7 +237,6 @@ impl HelixMemoryEngine {
     pub fn search(
         &mut self,
         query: &str,
-        sona: Option<&ruvector_sona::SonaEngine>,
         workspace_path: &str,
         limit: usize,
     ) -> anyhow::Result<Vec<MemoryMatch>> {
@@ -263,52 +281,28 @@ impl HelixMemoryEngine {
 
         // 2. Run Dense Vector matching
         let mut dense_matches = Vec::new();
-        if !self.index.is_empty() {
-            let query_vec_res = self.embed_text(query);
-            if let Ok(query_vector) = query_vec_res {
-                let mut adjusted_vector = query_vector;
-                if let Some(sona_engine) = sona {
-                    let mut shift = vec![0.0f32; 384];
-                    sona_engine.apply_micro_lora(&adjusted_vector, &mut shift);
-                    for (q, s) in adjusted_vector.iter_mut().zip(shift) {
-                        *q += s;
-                    }
-                }
-
-                // Retrieve candidate row IDs for the active workspace and global memories
-                let prep_res = self.db.prepare("SELECT id FROM memory_metadata WHERE workspace_path = ? OR workspace_path = 'global'");
-                if let Ok(mut stmt) = prep_res {
-                    let query_res = stmt.query_map([workspace_path], |row| {
-                        row.get::<_, i64>(0).map(|id| id as u64)
-                    });
-                    if let Ok(sqlite_ids) = query_res {
-                        let allowed_ids: Vec<u64> = sqlite_ids
-                            .filter_map(Result::ok)
-                            .filter(|&id| self.index.contains(id))
-                            .collect();
-
-                        if !allowed_ids.is_empty() {
-                            let (scores, ids) = self.index.search_with_allowlist(
-                                &adjusted_vector,
-                                limit,
-                                Some(&allowed_ids),
-                            );
-                            for (score, id) in scores.into_iter().zip(ids) {
-                                if let Ok((text, file_path)) = self.db.query_row(
-                                    "SELECT text, file_path FROM memory_metadata WHERE id = ?",
-                                    [id as i64],
-                                    |row| {
-                                        let t: String = row.get(0).unwrap_or_default();
-                                        let f: Option<String> = row.get(1).unwrap_or(None);
-                                        Ok((t, f))
-                                    },
-                                ) {
-                                    dense_matches.push((id, text, file_path, score));
-                                }
-                            }
+        let ids = self.row_ids(workspace_path);
+        if !ids.is_empty() {
+            match self
+                .embed_text(query)
+                .and_then(|vector| Ok((vector, self.catch_up(&ids)?)))
+            {
+                Ok((vector, allowed)) if !allowed.is_empty() => {
+                    let (scores, ids) =
+                        self.index
+                            .search_with_allowlist(&vector, limit, Some(&allowed));
+                    for (score, id) in scores.into_iter().zip(ids) {
+                        if let Ok((text, file_path)) = self.db.query_row(
+                            "SELECT text, file_path FROM memory_metadata WHERE id = ?",
+                            [id as i64],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                        ) {
+                            dense_matches.push((id, text, file_path, score));
                         }
                     }
                 }
+                Ok(_) => {}
+                Err(e) => tracing::info!("Memory search used keywords only: {e:#}"),
             }
         }
 
@@ -459,12 +453,7 @@ mod tests {
 
         // Test search in workspace A
         let matches_a = engine
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(
             !matches_a.is_empty(),
@@ -476,9 +465,7 @@ mod tests {
         );
 
         // Test workspace isolation: search for Cargo in workspace A (should find nothing from workspace B)
-        let matches_cargo_a = engine
-            .search("package manager", None, workspace_a, 5)
-            .unwrap();
+        let matches_cargo_a = engine.search("package manager", workspace_a, 5).unwrap();
         for m in &matches_cargo_a {
             assert!(
                 !m.text.contains("Cargo"),
@@ -487,9 +474,7 @@ mod tests {
         }
 
         // Test search in workspace B
-        let matches_cargo_b = engine
-            .search("package manager", None, workspace_b, 5)
-            .unwrap();
+        let matches_cargo_b = engine.search("package manager", workspace_b, 5).unwrap();
         assert!(
             !matches_cargo_b.is_empty(),
             "Should find matches in workspace B"
@@ -499,18 +484,14 @@ mod tests {
             "Best match should be about Cargo"
         );
 
-        // Test persistence and reload
+        // Test persistence and reload, also without the vector index
         engine.persist().unwrap();
         drop(engine);
+        std::fs::remove_file(temp_dir.path().join("memory_index.tvim")).unwrap();
 
         let mut reloaded = HelixMemoryEngine::new(temp_dir.path()).unwrap();
         let matches_reload = reloaded
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(!matches_reload.is_empty());
         assert!(matches_reload[0].text.contains("Rust"));
@@ -518,12 +499,7 @@ mod tests {
         // Test clearing workspace A
         reloaded.clear_workspace(workspace_a).unwrap();
         let matches_cleared = reloaded
-            .search(
-                "What is safety and speed in programming?",
-                None,
-                workspace_a,
-                5,
-            )
+            .search("What is safety and speed in programming?", workspace_a, 5)
             .unwrap();
         assert!(
             matches_cleared.is_empty(),
@@ -579,9 +555,7 @@ mod tests {
         assert_eq!(engine.size(), 1);
 
         // Search should now only find first memory
-        let matches = engine
-            .search("First memory snippet", None, workspace, 5)
-            .unwrap();
+        let matches = engine.search("First memory snippet", workspace, 5).unwrap();
         assert_eq!(matches.len(), 1);
         assert!(matches[0].text.contains("First"));
 
