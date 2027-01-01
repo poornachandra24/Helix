@@ -5,13 +5,18 @@
 //! dynamically routed to Logfire and persisted across sessions without relying on
 //! reloadable Per-Layer Filters that can corrupt subscriber FilterIds.
 
+use crate::core::persistence::redact_text;
 use anyhow::{Context as _, Result};
-use opentelemetry::{Context, trace::TracerProvider};
+use opentelemetry::{
+    Array, Context, Value as OtelValue,
+    trace::{Status, TracerProvider},
+};
 use opentelemetry_sdk::{
     Resource,
     trace::{SdkTracerProvider, Span, SpanData, SpanExporter, SpanProcessor},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
@@ -183,13 +188,39 @@ impl DynamicSpanProcessor {
     }
 }
 
+/// Mask known credential formats. Spans leave the machine and carry prompts and tool output.
+fn redact_span(span: &mut SpanData) {
+    let events = span.events.events.iter_mut();
+    let attributes = events.flat_map(|e| {
+        if let Cow::Owned(name) = &mut e.name {
+            *name = redact_text(name);
+        }
+        &mut e.attributes
+    });
+    for attribute in attributes.chain(&mut span.attributes) {
+        match &mut attribute.value {
+            OtelValue::String(s) => *s = redact_text(s.as_str()).into(),
+            OtelValue::Array(Array::String(list)) => {
+                for s in list {
+                    *s = redact_text(s.as_str()).into();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Status::Error { description } = &mut span.status {
+        *description = redact_text(description).into();
+    }
+}
+
 impl SpanProcessor for DynamicSpanProcessor {
     fn on_start(&self, _span: &mut Span, _cx: &Context) {}
 
-    fn on_end(&self, span: SpanData) {
+    fn on_end(&self, mut span: SpanData) {
         if let Ok(guard) = self.sender.lock()
             && let Some(ref tx) = *guard
         {
+            redact_span(&mut span);
             let _ = tx.send(TelemetryMsg::Span(Box::new(span)));
         }
     }
@@ -415,6 +446,8 @@ impl TelemetryManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
 
     fn test_resource() -> Resource {
         Resource::builder().with_service_name("helix-test").build()
@@ -507,6 +540,42 @@ mod tests {
             assert_eq!(span_data.name, "test_span");
         } else {
             panic!("Expected TelemetryMsg::Span");
+        }
+    }
+
+    /// What reaches the exporter, whichever part of a span held the secret.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exported_spans_hold_no_credentials() {
+        use opentelemetry::trace::{Span as _, Tracer, TracerProvider};
+        const KEY: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz";
+
+        let processor = DynamicSpanProcessor::new(test_resource());
+        let exporter = InMemorySpanExporter::default();
+        processor.attach_exporter(exporter.clone());
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_span_processor(processor.clone())
+            .build();
+        let mut span = provider.tracer("test").start("tool_call");
+        span.set_attribute(KeyValue::new("input", format!("use {KEY} please")));
+        span.set_attribute(KeyValue::new(
+            "tool.args",
+            r#"{"password": "hunter2hunter2", "n": 3}"#,
+        ));
+        span.set_attribute(KeyValue::new("steps_count", 4));
+        span.add_event(
+            format!("failed with {KEY}"),
+            vec![KeyValue::new("error", KEY)],
+        );
+        span.set_status(Status::error(format!("bad key {KEY}")));
+        span.end();
+        processor.force_flush().unwrap();
+
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        let sent = format!("{spans:?}");
+        assert!(!sent.contains(KEY) && !sent.contains("hunter2"), "{sent}");
+        for kept in ["use [REDACTED_API_KEY] please", "\\\"n\\\":3", "I64(4)"] {
+            assert!(sent.contains(kept), "{kept} is missing in {sent}");
         }
     }
 }

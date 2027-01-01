@@ -1,244 +1,167 @@
-#![allow(clippy::collapsible_if)]
+//! `helix run`: one goal without a conversation.
 
 use anyhow::Result;
 use console::style;
-use std::io::{self, Write};
-use tokio::sync::mpsc;
+use std::io::Write;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use crate::config;
-use crate::core::engine;
-use crate::core::persistence;
-use crate::core::prompt;
-use crate::core::verify;
-use crate::memory;
-use crate::memory::skills;
-use crate::tools::sandbox;
+use super::helpers::{env_flag, set_auto_approve};
+use super::session::{Prepared, prepare};
+use crate::config::{self, ApiFormat, AppConfig, Provider};
+use crate::core::persistence::Session;
+use crate::core::progress::Progress;
+use crate::core::prompt::Surface;
 
-use super::helpers::{
-    build_context, build_model, build_tool_registry, init_mcp_tools, set_auto_approve,
-};
-
-#[derive(Debug, Clone, Default)]
+#[derive(clap::Args, Debug)]
 pub struct RunOptions {
+    /// The goal or instruction to execute
     pub goal: String,
+
+    /// Automatically approve tool execution without interactive confirmation prompts
+    #[arg(short = 'y', long = "yes", alias = "non-interactive")]
     pub yes: bool,
+
+    /// Model to use for this execution
+    #[arg(short, long)]
     pub model: Option<String>,
+
+    /// Provider name or endpoint to use
+    #[arg(short, long)]
     pub provider: Option<String>,
+
+    /// API key override
+    #[arg(long)]
     pub api_key: Option<String>,
+
+    /// Base URL override
+    #[arg(long)]
     pub api_base: Option<String>,
+
+    /// Disable local ONNX semantic memory and embeddings (lean benchmark mode)
+    #[arg(long)]
     pub no_memory: bool,
+
+    /// Disable secondary LLM self-reflection calls to minimize harness tax
+    #[arg(long)]
     pub no_reflection: bool,
+
+    /// Do not run the project's tests after code changes
+    #[arg(long)]
     pub no_verify: bool,
+
+    /// Split the goal among parallel subagents
+    #[arg(long)]
     pub swarm: bool,
+
+    /// Maximum agent tool loop iterations (default: 30, 0 for unlimited)
+    #[arg(long, default_value_t = DEFAULT_STEPS)]
     pub max_iterations: usize,
+
+    /// Reasoning effort / thinking level (off, low, medium, high, or budget in tokens)
+    #[arg(long = "thinking", alias = "reasoning-effort")]
     pub thinking: Option<String>,
+
+    /// Context window size override in tokens
+    #[arg(long)]
     pub context_window: Option<usize>,
+
+    /// Response headroom / max output token reservation
+    #[arg(long = "response-headroom", alias = "max-tokens")]
     pub response_headroom: Option<usize>,
+
+    /// Image file path or URL to attach to the initial prompt (repeatable)
+    #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<String>,
+
+    /// Path to export execution trajectory JSON (for Harbor / evaluation leaderboards)
+    #[arg(long)]
     pub output_trajectory: Option<String>,
+
+    /// Enable Logfire OpenTelemetry tracing for this run
+    #[arg(long, alias = "logfire")]
+    pub trace: bool,
 }
 
-/// Run one goal. Returns whether it succeeded; the reason for a failure has been printed.
-pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Result<bool> {
-    let mut effective_config = app_config.clone();
+impl RunOptions {
+    /// Options given on the command line take precedence over the saved configuration.
+    fn apply_to(&self, config: &mut AppConfig) {
+        if let Some(model) = &self.model {
+            config.active_model = model.clone();
+        }
+        if let Some(provider) = &self.provider {
+            config.active_provider = provider.clone();
+        }
+        if let Some(level) = &self.thinking {
+            config.thinking_level = Some(level.clone());
+        }
+        config.context_window_override = self.context_window.or(config.context_window_override);
+        config.response_headroom = self.response_headroom.or(config.response_headroom);
+        if self.api_key.is_none() && self.api_base.is_none() {
+            return;
+        }
+        let name = config.active_provider.clone();
+        let known = config.providers.iter().position(|p| p.name == name);
+        let index = known.unwrap_or_else(|| {
+            config.providers.push(Provider {
+                name,
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key: None,
+                api_format: ApiFormat::OpenAiCompatible,
+            });
+            config.providers.len() - 1
+        });
+        let provider = &mut config.providers[index];
+        if let Some(key) = &self.api_key {
+            provider.api_key = Some(key.clone());
+        }
+        if let Some(url) = &self.api_base {
+            provider.base_url = url.clone();
+        }
+    }
 
-    if opts.yes {
+    fn steps(&self) -> usize {
+        let from_env = || std::env::var("HELIX_MAX_ITERATIONS").ok()?.parse().ok();
+        match self.max_iterations {
+            DEFAULT_STEPS => from_env().unwrap_or(DEFAULT_STEPS),
+            steps => steps,
+        }
+    }
+}
+
+const DEFAULT_STEPS: usize = 30;
+
+/// Run one goal. Returns whether it succeeded; the reason for a failure has been printed.
+pub async fn run_single(mut config: AppConfig, options: &RunOptions) -> Result<bool> {
+    options.apply_to(&mut config);
+    if options.yes {
         set_auto_approve(true);
     }
-
-    if let Some(ref m) = opts.model {
-        effective_config.active_model = m.clone();
-    }
-
-    if let Some(ref p) = opts.provider {
-        effective_config.active_provider = p.clone();
-    }
-
-    if let Some(ref t) = opts.thinking {
-        effective_config.thinking_level = Some(t.clone());
-    }
-
-    if let Some(cw) = opts.context_window {
-        effective_config.context_window_override = Some(cw);
-    }
-
-    if let Some(rh) = opts.response_headroom {
-        effective_config.response_headroom = Some(rh);
-    }
-
-    if opts.api_key.is_some() || opts.api_base.is_some() {
-        if let Some(active) = effective_config
-            .providers
-            .iter_mut()
-            .find(|p| p.name == effective_config.active_provider)
-        {
-            if let Some(ref key) = opts.api_key {
-                active.api_key = Some(key.clone());
-            }
-            if let Some(ref base) = opts.api_base {
-                active.base_url = base.clone();
-            }
-        } else {
-            effective_config.providers.push(config::Provider {
-                name: effective_config.active_provider.clone(),
-                base_url: opts
-                    .api_base
-                    .clone()
-                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
-                api_key: opts.api_key.clone(),
-                api_format: config::ApiFormat::OpenAiCompatible,
-            });
-        }
-    }
-
-    let data_dir = config::get_data_dir()?;
-    let _skill_reg = skills::SkillRegistry::new(data_dir.join("skills"))?;
-    let sandbox = sandbox::SharedSandbox::new(effective_config.sandbox_mode);
-    let mut tools = build_tool_registry(
-        sandbox.clone(),
-        data_dir.join("skills"),
-        effective_config.clone(),
-    );
-
-    // Initialize MCP tools without automatically registering them into the active tool registry
-    let (_mcp_registry, mcp_tools) = init_mcp_tools().await?;
-
-    // Load available skills
-    let mut all_skills = std::collections::HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(data_dir.join("skills")) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let path = entry.path();
-            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-            if path.is_file() && matches!(ext, "txt" | "md") {
-                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        all_skills.insert(name.to_string(), content);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut all_mcp_map = std::collections::HashMap::new();
-    for t in mcp_tools {
-        all_mcp_map.insert(
-            t.name.clone(),
-            std::sync::Arc::new(t) as std::sync::Arc<dyn crate::tools::Tool>,
-        );
-    }
-
-    let dynamic_state =
-        std::sync::Arc::new(std::sync::Mutex::new(crate::tools::DynamicRegistryState {
-            all_mcp_tools: all_mcp_map,
-            all_skills,
-            active_tools: std::collections::HashSet::new(),
-            active_skills: std::collections::HashSet::new(),
-            changed: false,
-        }));
-
-    // Register dynamic loader tools into tools
-    tools.register(
-        crate::tools::builtins::ListAvailableToolsAndSkillsTool::new(dynamic_state.clone()),
-    );
-    tools.register(crate::tools::builtins::LoadToolOrSkillTool::new(
-        dynamic_state.clone(),
-    ));
-    tools.register(crate::tools::builtins::UnloadToolOrSkillTool::new(
-        dynamic_state.clone(),
-    ));
-
-    // Store core tools copy for Engine
-    let mut core_tools = std::collections::HashMap::new();
-    for (name, tool) in &tools.tools {
-        core_tools.insert(name.clone(), tool.clone());
-    }
-
-    let disable_memory = opts.no_memory
-        || std::env::var("HELIX_NO_MEMORY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-    let disable_reflection = opts.no_reflection
-        || std::env::var("HELIX_NO_REFLECTION")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-    let effective_max_iterations = if opts.max_iterations != 30 {
-        opts.max_iterations
-    } else if let Ok(val) = std::env::var("HELIX_MAX_ITERATIONS") {
-        val.parse::<usize>().unwrap_or(opts.max_iterations)
-    } else {
-        opts.max_iterations
-    };
-
-    let memory_engine = if !disable_memory {
-        let memory_dir = data_dir.join("memory");
-        memory::HelixMemoryEngine::new(&memory_dir).ok()
-    } else {
-        None
-    };
-
-    let system_prompt = prompt::build(
-        prompt::Surface::Headless,
-        effective_config.sandbox_mode,
-        &std::env::current_dir()?,
-    );
-
-    let lookup_client = crate::model::registry::build_lookup_client();
-    let context = build_context(
-        &effective_config,
-        &system_prompt,
-        &tools.descriptors(),
-        &lookup_client,
-    )
-    .await;
-    let model = build_model(&effective_config);
-    let session = persistence::Session::new(None)?;
-
-    let mut engine = engine::Engine::new(model, context, tools, session, core_tools, dynamic_state)
+    let with_memory = !options.no_memory && !env_flag("HELIX_NO_MEMORY");
+    let Prepared {
+        engine,
+        sandbox,
+        system_prompt,
+        mcp: _mcp, // its servers run until this is dropped
+        ..
+    } = prepare(&config, Surface::Headless, Session::new(None)?, with_memory).await?;
+    let mut engine = engine
         .with_headless(true)
-        .with_reflection(!disable_reflection)
-        .with_max_iterations(effective_max_iterations);
+        .with_reflection(!options.no_reflection && !env_flag("HELIX_NO_REFLECTION"))
+        .with_max_iterations(options.steps());
+    engine.run_tests = !options.no_verify;
 
-    engine.verifier = Some(verify::Verifier::new(
-        sandbox.clone(),
-        effective_config.verify.clone(),
-    ));
-    engine.run_tests = !opts.no_verify;
-    if let Some(mem) = memory_engine {
-        engine = engine.with_memory(mem);
-    }
+    println!("🚀 Running: {}\n", style(&options.goal).bold());
+    let (tx, rx) = unbounded_channel();
+    let printer = tokio::spawn(print_progress(rx));
+    sandbox.set_mode(config.sandbox_mode);
 
-    println!("🚀 Running: {}\n", style(&opts.goal).bold());
-
-    // Streaming for non-interactive run too
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let printer = tokio::spawn(async move {
-        while let Some(token) = rx.recv().await {
-            let is_control = matches!(token.as_str(), "\x02" | "\x03" | "\x04");
-            let is_status = token.starts_with("\x1b[S") || token.starts_with("\x1b[H");
-            if is_control || is_status {
-                // Spinner updates and reasoning are for the interactive display only.
-            } else if token == "\x1b[R" {
-                println!();
-            } else if token.starts_with("\x1b[T") {
-                let msg = token.strip_prefix("\x1b[T").unwrap_or("");
-                println!("{}", msg);
-                io::stdout().flush().ok();
-            } else {
-                print!("{}", token);
-                io::stdout().flush().ok();
-            }
-        }
-    });
-
-    sandbox.set_mode(effective_config.sandbox_mode);
-
-    let mut goal = opts.goal.clone();
-    if opts.swarm {
+    let mut goal = options.goal.clone();
+    if options.swarm {
         goal.push_str(crate::tools::swarm::REQUEST);
     }
     let started = std::time::Instant::now();
-    let mut run_res = tokio::select! {
-        res = engine.run_turn_with_images(&system_prompt, &goal, &opts.images, Some(tx)) => {
+    let mut result = tokio::select! {
+        res = engine.run_turn_with_images(&system_prompt, &goal, &options.images, Some(tx)) => {
             printer.await.ok();
             res
         }
@@ -247,8 +170,8 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
             Err(anyhow::anyhow!("Execution cancelled by user"))
         }
     };
-    let finished = sandbox.finish_turn(run_res.is_ok()).await;
-    match &run_res {
+    let finished = sandbox.finish_turn(result.is_ok()).await;
+    match &result {
         Ok(_) => println!("\n\n{}", style("✔ Done.").green().bold()),
         Err(e) => println!("\n{}", style(format!("✘ {e:#}")).red()),
     }
@@ -257,19 +180,19 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         Ok(None) => {}
         Err(e) => {
             println!("{}", style(format!("✘ {e:#}")).red());
-            if run_res.is_ok() {
-                run_res = Err(e);
+            if result.is_ok() {
+                result = Err(e);
             }
         }
     }
 
-    if let Some(ref traj_path) = opts.output_trajectory {
+    if let Some(path) = &options.output_trajectory {
         let traj_json = serde_json::json!({
-            "goal": opts.goal,
-            "model": effective_config.active_model,
-            "provider": effective_config.active_provider,
-            "success": run_res.is_ok(),
-            "error": run_res.as_ref().err().map(|e| e.to_string()),
+            "goal": options.goal,
+            "model": config.active_model,
+            "provider": config.active_provider,
+            "success": result.is_ok(),
+            "error": result.as_ref().err().map(|e| e.to_string()),
             "duration_ms": started.elapsed().as_millis() as u64,
             "steps": engine.last_turn.steps,
             "tool_calls": engine.last_turn.tool_calls,
@@ -281,9 +204,9 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
             "history": engine.global_messages
         });
         let content = serde_json::to_string_pretty(&traj_json)?;
-        match config::write_private(std::path::Path::new(traj_path), content.as_bytes()) {
-            Ok(()) => println!("Trajectory exported to: {}", traj_path),
-            Err(e) => eprintln!("⚠️  Could not write trajectory to {traj_path}: {e}"),
+        match config::write_private(std::path::Path::new(path), content.as_bytes()) {
+            Ok(()) => println!("Trajectory exported to: {path}"),
+            Err(e) => eprintln!("⚠️  Could not write trajectory to {path}: {e}"),
         }
     }
 
@@ -291,5 +214,59 @@ pub async fn run_single(app_config: &config::AppConfig, opts: RunOptions) -> Res
         telemetry.flush().await;
     }
 
-    Ok(run_res.is_ok())
+    Ok(result.is_ok())
+}
+
+/// Spinner updates and reasoning are for the interactive display only.
+async fn print_progress(mut progress: UnboundedReceiver<Progress>) {
+    while let Some(report) = progress.recv().await {
+        match report {
+            Progress::Text(text) => print!("{text}"),
+            Progress::Note(text) => println!("{text}"),
+            Progress::Restart => println!(),
+            Progress::Reasoning(_) | Progress::Status(_) | Progress::Busy | Progress::Idle => {}
+        }
+        std::io::stdout().flush().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        run: RunOptions,
+    }
+
+    fn applied(args: &[&str]) -> AppConfig {
+        let cli = Cli::parse_from([&["helix", "goal"], args].concat());
+        let mut config = AppConfig::default();
+        cli.run.apply_to(&mut config);
+        config
+    }
+
+    #[test]
+    fn options_take_precedence_over_the_configuration() {
+        let config = applied(&["--model", "m", "--thinking", "low"]);
+        assert_eq!(config.active_model, "m");
+        assert_eq!(config.thinking_level.as_deref(), Some("low"));
+        assert_eq!(
+            config.response_headroom,
+            AppConfig::default().response_headroom
+        );
+        assert!(config.providers.is_empty());
+    }
+
+    #[test]
+    fn a_provider_can_be_given_entirely_by_options() {
+        let config = applied(&["-p", "mine", "--api-key", "k", "--api-base", "http://h/v1"]);
+        let provider = config.get_active_provider().unwrap();
+        assert_eq!(provider.base_url, "http://h/v1");
+        assert_eq!(provider.api_key.as_deref(), Some("k"));
+        let config = applied(&["-p", "mine", "--api-key", "k"]);
+        assert_eq!(config.providers[0].base_url, "https://api.openai.com/v1");
+    }
 }

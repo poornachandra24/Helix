@@ -16,11 +16,13 @@
 //!
 //! `tool` matches every call to a tool and `tool:pattern` matches its subject (the command, path
 //! or URL), where `*` matches any text. For example `bash:cargo test*` or `write_file:src/*`.
+//! Paths may be relative to the workspace, absolute or start with `~/`.
 
+use super::sandbox::SandboxMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 /// `[permissions]` table in `config.toml`.
@@ -97,17 +99,35 @@ fn grant_for_session(rules: Vec<String>) {
     }
 }
 
+/// The argument of `tool` that rules match against. Tools ignore arguments they do not know, so a
+/// call must not be judged by one of those.
+fn subject_keys(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "bash" => &["cmd"],
+        "web_fetch" => &["url"],
+        "web_search" => &["query"],
+        "wasm_execute" => &["wasm_file"],
+        "add_skill" => &["name"],
+        _ if takes_path(tool) => &["path"],
+        _ => &["cmd", "path", "url", "wasm_file", "name", "query"],
+    }
+}
+
+fn takes_path(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read_file" | "read_image" | "write_file" | "str_replace" | "list_dir" | "grep" | "glob"
+    )
+}
+
 /// The part of a call that rules match against.
-pub fn subject_of(args: &Value) -> String {
-    if let Some(cmd) = args["cmd"].as_str() {
-        return cmd.trim().to_string();
-    }
-    if let Some(path) = args["path"].as_str() {
-        return normalize_path(path);
-    }
-    for key in ["url", "wasm_file", "name", "query"] {
-        if let Some(value) = args[key].as_str() {
-            return value.trim().to_string();
+pub fn subject_of(tool: &str, args: &Value) -> String {
+    for key in subject_keys(tool) {
+        if let Some(value) = args[*key].as_str() {
+            return match *key {
+                "path" => normalize_path(value),
+                _ => value.trim().to_string(),
+            };
         }
     }
     String::new()
@@ -123,30 +143,82 @@ pub fn register_workspace_copy(path: std::path::PathBuf) {
     }
 }
 
-/// Lexically normalise a path so that `src/../.env` cannot match `src/*`.
+static SANDBOX_MODE: RwLock<SandboxMode> = RwLock::new(SandboxMode::Local);
+
+/// Containers have their own paths for the files of the workspace.
+pub fn set_sandbox_mode(mode: SandboxMode) {
+    if let Ok(mut current) = SANDBOX_MODE.write() {
+        *current = mode;
+    }
+}
+
+/// Make a path absolute and resolve `.` and `..` in it.
+fn absolute(path: &str) -> PathBuf {
+    let mode = SANDBOX_MODE.read().map(|m| *m).unwrap_or_default();
+    absolute_in(mode, path)
+}
+
+fn absolute_in(mode: SandboxMode, path: &str) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let path = super::sandbox::host_path(mode, &cwd, path.trim());
+    let mut full = PathBuf::new();
+    for component in cwd.join(path).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                full.pop();
+            }
+            other => full.push(other),
+        }
+    }
+    full
+}
+
+fn with_slashes(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// The same text for every way to write a path: relative to the workspace for files in it,
+/// absolute for all others. So `src/../.env` cannot match `src/*`.
 fn normalize_path(path: &str) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let mut parts: Vec<String> = Vec::new();
-    let path = Path::new(path.trim());
+    let full = absolute(path);
     let copies = WORKSPACE_COPIES
         .read()
         .map(|c| c.clone())
         .unwrap_or_default();
     let relative = std::iter::once(&cwd)
         .chain(&copies)
-        .find_map(|base| path.strip_prefix(base).ok())
-        .unwrap_or(path);
-    for component in relative.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir if parts.last().is_some_and(|p| p != ".." && p != "/") => {
-                parts.pop();
-            }
-            Component::RootDir => parts.push("/".to_string()),
-            other => parts.push(other.as_os_str().to_string_lossy().into_owned()),
-        }
+        .find_map(|base| full.strip_prefix(base).ok())
+        .unwrap_or(&full);
+    with_slashes(relative)
+}
+
+/// Whether the pattern of a rule covers `subject`. Patterns for paths may be written relative to
+/// the workspace, absolute or with `~`.
+fn pattern_matches(pattern: &str, tool: &str, subject: &str) -> bool {
+    if wildcard_match(pattern, subject) {
+        return true;
     }
-    parts.join("/").replacen("//", "/", 1)
+    if !takes_path(tool) {
+        return false;
+    }
+    let home = directories::BaseDirs::new();
+    let pattern = match (pattern.strip_prefix("~/"), &home) {
+        (Some(rest), Some(dirs)) => with_slashes(&dirs.home_dir().join(rest)),
+        _ => pattern.to_string(),
+    };
+    wildcard_match(&normalize_path(&pattern), subject)
+        || Path::new(&pattern).is_absolute()
+            && wildcard_match(
+                &with_slashes(&absolute(&pattern)),
+                &with_slashes(&absolute(subject)),
+            )
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -189,7 +261,17 @@ fn allow_matches(rule: &str, tool: &str, subject: &str) -> bool {
         None => true,
         // `bash:cargo test*` must not approve `cargo test; rm -rf ~`.
         Some(p) if tool == "bash" && is_compound_command(subject) => p == subject,
-        Some(p) => wildcard_match(p, subject),
+        Some(p) => pattern_matches(p, tool, subject),
+    }
+}
+
+/// Marks a grant for one exact command, in which `*` is no wildcard.
+const EXACT: &str = "bash=";
+
+fn grant_matches(grant: &str, tool: &str, subject: &str) -> bool {
+    match grant.strip_prefix(EXACT) {
+        Some(command) => tool == "bash" && command == subject,
+        None => allow_matches(grant, tool, subject),
     }
 }
 
@@ -199,7 +281,7 @@ fn deny_matches(rule: &str, tool: &str, subject: &str) -> bool {
         return false;
     }
     let Some(pattern) = pattern else { return true };
-    if wildcard_match(pattern, subject) {
+    if pattern_matches(pattern, tool, subject) {
         return true;
     }
     tool == "bash"
@@ -212,11 +294,8 @@ fn evaluate(rules: &PermissionRules, grants: &[String], tool: &str, subject: &st
     if let Some(rule) = rules.deny.iter().find(|r| deny_matches(r, tool, subject)) {
         return Verdict::Deny(rule.clone());
     }
-    if rules
-        .allow
-        .iter()
-        .chain(grants)
-        .any(|r| allow_matches(r, tool, subject))
+    if rules.allow.iter().any(|r| allow_matches(r, tool, subject))
+        || grants.iter().any(|g| grant_matches(g, tool, subject))
     {
         return Verdict::Allow;
     }
@@ -231,6 +310,8 @@ fn session_scope(tool: &str, subject: &str) -> (String, Vec<String>) {
             if !is_compound_command(subject)
                 && let [program, sub, ..] = words[..]
                 && !sub.starts_with('-')
+                && !program.contains('*')
+                && !sub.contains('*')
             {
                 let prefix = format!("{program} {sub}");
                 return (
@@ -240,7 +321,7 @@ fn session_scope(tool: &str, subject: &str) -> (String, Vec<String>) {
             }
             (
                 "for this exact command".to_string(),
-                vec![format!("bash:{subject}")],
+                vec![format!("{EXACT}{subject}")],
             )
         }
         "write_file" | "str_replace" => (
@@ -289,7 +370,7 @@ pub fn authorize_check(cmd: &str, purpose: &str) -> bool {
         }
         let agreed = crate::cli::helpers::prompt_for_check(cmd, purpose).unwrap_or(false);
         if agreed {
-            grant_for_session(vec![format!("bash:{cmd}")]);
+            grant_for_session(vec![format!("{EXACT}{cmd}")]);
         } else {
             let mut declined = DECLINED_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
             declined.push(cmd.to_string());
@@ -314,7 +395,7 @@ fn on_blocking_thread<T>(f: impl FnOnce() -> T) -> T {
 pub fn authorize(tool: &str, args: &Value, request: Option<&ApprovalRequest>) -> Result<Decision> {
     use std::io::IsTerminal;
 
-    let subject = subject_of(args);
+    let subject = subject_of(tool, args);
     match evaluate(&config_rules(), &session_grants(), tool, &subject) {
         Verdict::Deny(rule) => return Ok(Decision::Blocked(rule)),
         Verdict::Allow => return Ok(Decision::Allow),
@@ -401,14 +482,92 @@ mod tests {
     #[test]
     fn path_rules_cannot_be_dodged_with_dot_dot() {
         let r = rules(&["write_file:src/*"], &["read_file:.env"]);
-        let subject = subject_of(&json!({"path": "src/../.env"}));
+        let subject = subject_of("read_file", &json!({"path": "src/../.env"}));
         assert_eq!(subject, ".env");
         assert_eq!(evaluate(&r, &[], "write_file", &subject), Verdict::Ask);
         assert!(matches!(
             evaluate(&r, &[], "read_file", &subject),
             Verdict::Deny(_)
         ));
-        assert_eq!(subject_of(&json!({"path": "/etc/hosts"})), "/etc/hosts");
+        #[cfg(unix)]
+        assert_eq!(
+            subject_of("read_file", &json!({"path": "/etc/hosts"})),
+            "/etc/hosts"
+        );
+    }
+
+    #[test]
+    fn every_way_to_write_a_path_is_the_same_file() {
+        let here = std::env::current_dir().unwrap();
+        let folder = here.file_name().unwrap().to_string_lossy();
+        let full = here.join(".env").to_string_lossy().into_owned();
+        let paths = [
+            ".env".to_string(),
+            "./.env".to_string(),
+            format!("../{folder}/.env"),
+            here.join("x/../.env").to_string_lossy().into_owned(),
+            full,
+        ];
+        let folder_rule = format!("{}/*", here.display());
+        for path in &paths {
+            let subject = subject_of("read_file", &json!({"path": path}));
+            assert_eq!(subject, ".env", "{path}");
+            for pattern in paths.iter().chain([&folder_rule]) {
+                let rule = format!("read_file:{pattern}");
+                assert!(deny_matches(&rule, "read_file", &subject), "{rule}");
+            }
+        }
+        let other = subject_of("read_file", &json!({"path": "src/main.rs"}));
+        assert!(!deny_matches("read_file:./.env", "read_file", &other));
+    }
+
+    #[test]
+    fn paths_in_a_container_are_the_files_of_the_workspace() {
+        let here = std::env::current_dir().unwrap();
+        for path in [
+            ".env",
+            "./.env",
+            "/workspace/.env",
+            "/workspace//x/../.env",
+            "/.env",
+            &here.join(".env").to_string_lossy(),
+        ] {
+            let found = absolute_in(SandboxMode::Docker, path);
+            assert_eq!(found, here.join(".env"), "{path}");
+        }
+        let found = absolute_in(SandboxMode::Wasm, "//.env");
+        assert_eq!(found, here.join(".env"));
+    }
+
+    #[test]
+    fn unknown_arguments_do_not_change_what_a_call_is() {
+        let args = json!({"path": ".env", "cmd": "x", "url": "y"});
+        assert_eq!(subject_of("read_file", &args), ".env");
+        let args = json!({"url": "http://a", "path": "b", "cmd": "c"});
+        assert_eq!(subject_of("web_fetch", &args), "http://a");
+        assert_eq!(
+            subject_of("bash", &json!({"cmd": " ls ", "path": "b"})),
+            "ls"
+        );
+    }
+
+    #[test]
+    fn a_star_in_an_approved_command_is_no_wildcard() {
+        let (label, grants) = session_scope("bash", "rm build/*");
+        assert_eq!(label, "for this exact command");
+        let none = rules(&[], &[]);
+        assert_eq!(
+            evaluate(&none, &grants, "bash", "rm build/*"),
+            Verdict::Allow
+        );
+        for cmd in ["rm build/../../other", "rm build/x /etc"] {
+            assert_eq!(evaluate(&none, &grants, "bash", cmd), Verdict::Ask, "{cmd}");
+        }
+        let (_, grants) = session_scope("bash", "rm -rf build/*");
+        assert_eq!(
+            evaluate(&none, &grants, "bash", "rm -rf build/../../other"),
+            Verdict::Ask
+        );
     }
 
     #[test]
@@ -416,6 +575,6 @@ mod tests {
         let (_, simple) = session_scope("bash", "cargo test --lib");
         assert_eq!(simple, vec!["bash:cargo test", "bash:cargo test *"]);
         let (_, compound) = session_scope("bash", "cargo test | tee x");
-        assert_eq!(compound, vec!["bash:cargo test | tee x"]);
+        assert_eq!(compound, vec!["bash=cargo test | tee x"]);
     }
 }

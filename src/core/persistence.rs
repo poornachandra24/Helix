@@ -1,5 +1,3 @@
-#![allow(clippy::collapsible_if)]
-
 use anyhow::Result;
 use chrono::{DateTime, Local};
 use serde_json::Value;
@@ -128,10 +126,10 @@ impl Session {
         let lines: Vec<&str> = content.lines().collect();
         let mut last_user_idx = None;
         for (i, line) in lines.iter().enumerate() {
-            if let Ok(event) = serde_json::from_str::<Value>(line) {
-                if event["event"].as_str() == Some("user_input") {
-                    last_user_idx = Some(i);
-                }
+            if let Ok(event) = serde_json::from_str::<Value>(line)
+                && event["event"] == "user_input"
+            {
+                last_user_idx = Some(i);
             }
         }
 
@@ -158,7 +156,13 @@ pub struct SessionMeta {
     pub id: String,
     pub path: PathBuf,
     pub modified_at: DateTime<Local>,
-    pub event_count: usize,
+}
+
+impl SessionMeta {
+    /// Reads the whole log, so call this only for sessions that are shown.
+    pub fn event_count(&self) -> usize {
+        fs::read_to_string(&self.path).map_or(0, |log| log.lines().count())
+    }
 }
 
 /// List all saved sessions, sorted by most-recently-modified first.
@@ -177,16 +181,10 @@ pub fn list_sessions() -> Result<Vec<SessionMeta>> {
             let meta = entry.metadata().ok()?;
             let modified: DateTime<Local> = meta.modified().ok()?.into();
 
-            // Count events by counting lines
-            let count = fs::read_to_string(&path)
-                .map(|s| s.lines().count())
-                .unwrap_or(0);
-
             Some(SessionMeta {
                 id,
                 path,
                 modified_at: modified,
-                event_count: count,
             })
         })
         .collect();
@@ -227,14 +225,19 @@ fn redact_value(value: &mut Value) {
                 let is_secret = lower_k.contains("api_key")
                     || lower_k.contains("secret")
                     || lower_k.contains("password");
-                if is_secret {
-                    if let Value::String(s) = v {
-                        let is_empty = s.is_empty();
-                        if !is_empty {
-                            *s = "[REDACTED_CREDENTIALS]".to_string();
-                            continue;
-                        }
-                    }
+                if is_secret
+                    && let Value::String(s) = v
+                    && !s.is_empty()
+                {
+                    *s = "[REDACTED_CREDENTIALS]".to_string();
+                    continue;
+                }
+                // The arguments of a tool call are JSON inside a string.
+                if k == "arguments"
+                    && let Value::String(s) = v
+                {
+                    *s = redact_text(s);
+                    continue;
                 }
                 redact_value(v);
             }
@@ -243,9 +246,9 @@ fn redact_value(value: &mut Value) {
     }
 }
 
-/// Replace anything that looks like a credential, leaving all other text (including its
-/// whitespace) untouched.
-pub fn redact_secrets(text: &str) -> String {
+/// Replace credentials in a well-known format. These consist of letters, digits, `-` and `_` only,
+/// so unlike [`redact_secrets`] this cannot hide a part of a command from someone who approves it.
+pub fn redact_known_tokens(text: &str) -> String {
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -265,6 +268,15 @@ pub fn redact_secrets(text: &str) -> String {
         )
         .expect("valid pattern")
     });
+    TOKENS.replace_all(text, "[REDACTED_API_KEY]").into_owned()
+}
+
+/// Replace anything that looks like a credential, leaving all other text (including its
+/// whitespace) untouched.
+pub fn redact_secrets(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
     static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
             .expect("valid pattern")
@@ -277,11 +289,46 @@ pub fn redact_secrets(text: &str) -> String {
         .expect("valid pattern")
     });
 
+    // HTTP headers, e.g. `Authorization: Bearer abc12345`.
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)\b((?:authorization|x[a-z-]*-key): *(?:[a-z]+ +)?|bearer +)([^\s"'$<\[{]{8,})"#,
+        )
+        .expect("valid pattern")
+    });
+    // Options and parameters, e.g. `--token=abc123` and `?api_key=abc123`. Not every assignment in
+    // lower case, as most of those are code.
+    static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)((?:--|[?&])[a-z0-9_-]*(?:api[_-]?key|secret|token|password)=["']?)([^\s"'$&]{6,})"#,
+        )
+        .expect("valid pattern")
+    });
+
     let text = PRIVATE_KEY.replace_all(text, "[REDACTED_PRIVATE_KEY]");
-    let text = TOKENS.replace_all(&text, "[REDACTED_API_KEY]");
+    let text = redact_known_tokens(&text);
+    let text = HEADER.replace_all(&text, "${1}[REDACTED_CREDENTIALS]");
+    let text = PARAMETER.replace_all(&text, "${1}[REDACTED_CREDENTIALS]");
     ASSIGNMENT
         .replace_all(&text, "${1}[REDACTED_CREDENTIALS]")
         .into_owned()
+}
+
+/// Like [`redact_secrets`], but text that is JSON, such as tool arguments, is also checked for
+/// fields whose name says that they hold a credential.
+pub fn redact_text(text: &str) -> String {
+    if text.starts_with(['{', '['])
+        && let Ok(mut value) = serde_json::from_str::<Value>(text)
+    {
+        let original = value.clone();
+        redact_value(&mut value);
+        return if value == original {
+            text.to_string()
+        } else {
+            value.to_string()
+        };
+    }
+    redact_secrets(text)
 }
 
 #[cfg(test)]
@@ -295,6 +342,34 @@ mod tests {
         let expected =
             "Here is my key: [REDACTED_API_KEY] and anthropic key: \"[REDACTED_API_KEY]\"";
         assert_eq!(redact_secrets(input), expected);
+    }
+
+    #[test]
+    fn credentials_in_commands_are_redacted() {
+        let hidden = [
+            "curl -H 'Authorization: Bearer secret_token_xyz' https://x",
+            "curl -H \"xi-api-key: secret_token_xyz\" https://x",
+            "Authorization: Basic secret_token_xyz",
+            "export DB_PASSWORD=secret_token_xyz; run",
+            "MY_API_KEY='secret_token_xyz' run",
+            "deploy --token=secret_token_xyz",
+            "curl 'https://x/?api_key=secret_token_xyz&q=1'",
+        ];
+        for text in hidden {
+            let shown = redact_secrets(text);
+            assert!(!shown.contains("secret_token_xyz"), "{shown}");
+        }
+        for text in [
+            "the bearer of this letter",
+            "run --max-tokens=1000000",
+            "client(max_tokens=1000000, token=get_token())",
+            "key = lookup(x)",
+            "let token = tokens.next();",
+            "author=someone",
+            "Authorization: Bearer $TOKEN",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
     }
 
     #[test]
@@ -313,6 +388,23 @@ mod tests {
         assert_eq!(val["api_key"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["password"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["nested"]["secret_token"], "[REDACTED_CREDENTIALS]");
+    }
+
+    #[test]
+    fn credentials_in_tool_arguments_are_redacted_and_the_json_stays_valid() {
+        for cmd in [
+            r#"export DB_PASSWORD="hunter2222""#,
+            r#"curl -d "X_TOKEN=hunter2222" url"#,
+        ] {
+            let arguments = json!({"cmd": cmd}).to_string();
+            let mut event = json!({"tool_calls": [{"function": {"arguments": arguments}}]});
+            redact_value(&mut event);
+            let saved = event["tool_calls"][0]["function"]["arguments"].as_str();
+            let saved: Value = serde_json::from_str(saved.unwrap()).unwrap();
+            assert!(!saved["cmd"].as_str().unwrap().contains("hunter2222"));
+        }
+        let untouched = r#"{ "cmd":  "ls" }"#;
+        assert_eq!(redact_text(untouched), untouched);
     }
 
     #[test]

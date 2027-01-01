@@ -4,7 +4,7 @@
 //!
 //! ## Key Components
 //!
-//! - [`Engine`]: The central autonomous execution loop driving model query-response-action turns.
+//! - [`Engine`]: The loop of model calls and tool calls that makes up a turn.
 //! - [`ContextManager`]: Handles active memory/message token budgets and compactions.
 //! - [`MetricsCollector`]: Records step execution latencies, tool call successes, and token costs.
 //! - [`Session`]: Tracks historical chats, file targets, and database storage state.
@@ -18,6 +18,7 @@ pub mod context;
 pub mod engine;
 pub mod metrics;
 pub mod persistence;
+pub mod progress;
 pub mod prompt;
 pub mod telemetry;
 pub mod verify;

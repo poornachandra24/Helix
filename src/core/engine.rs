@@ -5,11 +5,11 @@
     clippy::for_kv_map
 )]
 
+use crate::core::progress::{Progress, ProgressSender};
 use anyhow::{Context, Result};
 use console::style;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 
 use super::checkpoint::Checkpoints;
@@ -37,8 +37,12 @@ const SUMMARY_PROMPT: &str = "You compress the history of a coding session so th
     files read or changed and the relevant facts found in them; commands run and their outcome; decisions made; \
     and what remains to be done. Keep exact paths, names and error messages. Do not invent anything and do not address the user.";
 
-const REFLECTION_PROMPT: &str = "You review a coding agent's failed tool calls. In at most four short lines say why they failed \
-    and what to do differently next. Refer to exact paths, arguments and errors. No preamble.";
+const REFLECTION_PROMPT: &str = "You review a coding agent's progress after a tool call failed. Compare where the work stands with \
+    where it has to end up. Reply with exactly these three lines, each at most two sentences, with no preamble:\n\
+    Current state: what is done, and why the call failed\n\
+    Target state: what must be true for the user's request to be fulfilled\n\
+    Gap: what to do next, differently from before, to get from one to the other\n\
+    Refer to exact paths, arguments and errors.";
 
 /// Whether the code changed in a turn was checked afterwards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,9 +235,8 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
-/// Pre-configured list of static conversational greetings and common starter questions
-/// mapped to direct, instant response text to avoid model invocation overhead.
-pub const GREETINGS: &[(&str, &str)] = &[
+/// Messages that need no model, with their answers.
+const GREETINGS: &[(&str, &str)] = &[
     ("hi", "Hello! How can I help you today?"),
     ("hello", "Hello! How can I help you today?"),
     ("hey", "Hey there! How can I help you today?"),
@@ -272,6 +275,15 @@ pub const GREETINGS: &[(&str, &str)] = &[
         "I can search and read workspace files, execute sandboxed shell commands, run local tools via the Model Context Protocol (MCP), and help you write or debug code.",
     ),
 ];
+
+fn greeting(input: &str) -> Option<&'static str> {
+    let input = input
+        .trim()
+        .trim_end_matches(['?', '!', '.'])
+        .to_lowercase();
+    let (_, answer) = GREETINGS.iter().find(|(message, _)| *message == input)?;
+    Some(answer)
+}
 
 /// Parse a structured image attachment marker emitted by `read_file` / `read_image`.
 /// Returns `(path, mime_type, byte_len, data_url)` if valid.
@@ -319,7 +331,7 @@ pub fn build_user_content_with_images(input: &str, images: &[String]) -> Result<
     Ok(Value::Array(parts))
 }
 
-/// Main autonomous agent execution engine coordinating planning loops, tool dispatch,
+/// The engine loop: coordinates model calls, tool dispatch,
 /// local healer retries, metrics recording, and semantic query projection adaptation.
 pub struct Engine {
     /// Boxed model adapter — swap providers at runtime without recompiling.
@@ -550,7 +562,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         extra_messages: &[Value],
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<(ModelResponse, usize)> {
         let tools = self.tools.descriptors();
         let mut local_messages = self.global_messages.clone();
@@ -582,7 +594,7 @@ impl Engine {
                 }
                 ModelResponse::ParseError { raw_text, error } => {
                     if let Some(ref tx_val) = stream_tx {
-                        let _ = tx_val.send("\x1b[R".to_string());
+                        let _ = tx_val.send(Progress::Restart);
                     }
                     self.scope.line(&format!(
                         "  {}",
@@ -614,7 +626,7 @@ impl Engine {
     async fn dispatch_tools(
         &mut self,
         calls: Vec<ToolCall>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Vec<(ToolCall, ToolOutcome)> {
         let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
         let needs_approval = |call: &ToolCall| {
@@ -627,12 +639,12 @@ impl Engine {
 
         if !parallel.is_empty() {
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
+                let _ = tx.send(Progress::Busy);
                 let status = if parallel.len() == 1 {
                     let call = &calls[parallel[0]];
-                    format!("\x1b[S{}", describe_call(&call.name, &call.args))
+                    Progress::Status(describe_call(&call.name, &call.args))
                 } else {
-                    format!("\x1b[SRunning {} lookups", parallel.len())
+                    Progress::Status(format!("Running {} lookups", parallel.len()))
                 };
                 let _ = tx.send(status);
             }
@@ -661,9 +673,9 @@ impl Engine {
                 continue;
             }
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
+                let _ = tx.send(Progress::Busy);
                 let call = &calls[i];
-                let _ = tx.send(format!("\x1b[S{}", describe_call(&call.name, &call.args)));
+                let _ = tx.send(Progress::Status(describe_call(&call.name, &call.args)));
             }
             let mut running = tokio::task::JoinSet::new();
             running.spawn(run_tool(
@@ -743,11 +755,7 @@ impl Engine {
     }
 
     /// Keep the history within the context window, replacing dropped messages with a summary.
-    async fn compact_history(
-        &mut self,
-        extra_tokens: usize,
-        stream_tx: &Option<UnboundedSender<String>>,
-    ) {
+    async fn compact_history(&mut self, extra_tokens: usize, stream_tx: &Option<ProgressSender>) {
         let compaction = self
             .context
             .compact(std::mem::take(&mut self.global_messages), extra_tokens);
@@ -759,7 +767,9 @@ impl Engine {
             return;
         }
         if let Some(tx) = stream_tx {
-            let _ = tx.send("\x1b[T  Compact: summarizing older messages".to_string());
+            let _ = tx.send(Progress::Note(
+                "  Compact: summarizing older messages".to_string(),
+            ));
         }
 
         let max_tokens = self.context.summary_tokens();
@@ -793,17 +803,19 @@ impl Engine {
         *current = ContextManager::omission_note(count, current["_request"].as_str(), &summary);
     }
 
-    /// Ask the model, without tools, why the calls failed and add its advice to the history.
+    /// After a failure, have the model write down the current state, the target state and how to get
+    /// from one to the other, and add that to the history.
     async fn reflect(
         &mut self,
+        goal: &str,
         failures: &[(String, String)],
-        stream_tx: &Option<UnboundedSender<String>>,
+        stream_tx: &Option<ProgressSender>,
     ) {
         if let Some(tx) = stream_tx {
-            let _ = tx.send(format!(
-                "\x1b[T    [Self-Correction] '{}' failed. Reflecting...",
+            let _ = tx.send(Progress::Note(format!(
+                "    [Self-Correction] '{}' failed. Reflecting...",
                 style(&failures[0].0).cyan()
-            ));
+            )));
         }
         let failed: Vec<String> = failures
             .iter()
@@ -813,7 +825,8 @@ impl Engine {
         let request = json!({
             "role": "user",
             "content": format!(
-                "<transcript>\n{}\n</transcript>\n\nFailed calls:\n{}",
+                "<request>\n{}\n</request>\n\n<transcript>\n{}\n</transcript>\n\nFailed calls:\n{}",
+                crate::tools::output::preview(goal, 2_000),
                 super::context::transcript(recent, 600, 6_000),
                 failed.join("\n\n")
             ),
@@ -833,11 +846,11 @@ impl Engine {
         let advice = crate::tools::output::preview(advice.trim(), 1_200);
         if let Some(tx) = stream_tx {
             for line in advice.lines() {
-                let _ = tx.send(format!(
-                    "\x1b[T    {} {}",
+                let _ = tx.send(Progress::Note(format!(
+                    "    {} {}",
                     style("│").magenta().dim(),
                     style(line).color256(246)
-                ));
+                )));
             }
         }
         self.global_messages
@@ -856,7 +869,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         input: &str,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         self.run_turn_with_images(system_prompt, input, &[], stream_tx)
             .await
@@ -889,7 +902,22 @@ impl Engine {
         system_prompt: &str,
         input: &str,
         images: &[String],
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
+    ) -> Result<String> {
+        let result = self
+            .take_turn(system_prompt, input, images, stream_tx)
+            .await;
+        // Whatever happened: the display waits until nobody can send to it any more.
+        self.scope.close();
+        result
+    }
+
+    async fn take_turn(
+        &mut self,
+        system_prompt: &str,
+        input: &str,
+        images: &[String],
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         let turn_index = self.metrics.as_ref().map(|m| m.turn_count()).unwrap_or(0);
         tracing::Span::current().record("turn", turn_index);
@@ -902,73 +930,15 @@ impl Engine {
         // A cancelled turn can leave calls without results.
         super::context::close_dangling_calls(&mut self.global_messages);
 
-        // ── Check Greetings Cache (Lexical check) ─────────────────────────────
-        let cleaned = input.trim().to_lowercase();
-        let cleaned_trimmed = cleaned.strip_suffix('?').unwrap_or(&cleaned).trim();
-        let mut cache_hit: Option<String> = None;
-
-        // Never intercept greetings in headless/benchmark mode, with images, or on longer prompts
         if !self.is_headless
             && images.is_empty()
-            && input.split_whitespace().count() <= 3
-            && input.len() <= 30
+            && let Some(answer) = greeting(input)
         {
-            for (q, r) in GREETINGS {
-                if cleaned == *q || cleaned_trimmed == *q {
-                    cache_hit = Some((*r).to_string());
-                    break;
-                }
+            self.answer_greeting(input, answer, &stream_tx).await?;
+            if let Some(collector) = &mut self.metrics {
+                collector.record(timer.finish(turn_index, 0, 0, 0, false, false));
             }
-        }
-
-        if let Some(response) = cache_hit {
-            let span = tracing::Span::current();
-            span.record("output", response.as_str());
-            span.record("output_len", response.len());
-            span.record("tool_calls_count", 0usize);
-            span.record("steps_count", 0usize);
-            span.record("dataset.quality_tier", "high");
-            span.record("dataset.tools_used", "");
-            span.record("dataset.has_healer_retries", false);
-            span.record("dataset.healer_retry_count", 0usize);
-            span.record("dataset.is_successful", true);
-
-            // Echo inputs to local session/global logs
-            self.global_messages
-                .push(json!({"role": "user", "content": input}));
-            self.session
-                .append(json!({"event": "user_input", "content": input}))?;
-
-            // Stream response to the user with a dynamic token pacing animation
-            if let Some(ref tx) = stream_tx {
-                // Clear the querying spinner
-                let _ = tx.send("\x03".to_string());
-                for token in response.split_inclusive(char::is_whitespace) {
-                    let _ = tx.send(token.to_string());
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                }
-                let _ = tx.send("\x04".to_string());
-            }
-
-            self.global_messages
-                .push(json!({"role": "assistant", "content": response}));
-            self.session
-                .append(json!({"event": "assistant_output", "content": response}))?;
-            self.scope.close();
-
-            // Record metrics
-            if let Some(ref mut collector) = self.metrics {
-                let m = timer.finish(
-                    turn_index, 0,     // steps
-                    0,     // tool calls
-                    0,     // healer retries
-                    false, // compaction fired
-                    false, // is_err
-                );
-                collector.record(m);
-            }
-
-            return Ok(response);
+            return Ok(answer.to_string());
         }
 
         self.session.append(
@@ -989,7 +959,6 @@ impl Engine {
 
         let stream_tx_clone = stream_tx.clone();
         let result = self.run_turn_inner(system_prompt, input, stream_tx).await;
-        self.scope.close();
         self.last_turn.usage = self.usage().since(usage_before);
         self.report_usage();
         let turn = self.last_turn.clone();
@@ -1004,12 +973,12 @@ impl Engine {
                 _ => "",
             };
             if !warning.is_empty() {
-                let _ = tx.send(format!("\x1b[T{}", style(warning).yellow()));
+                let _ = tx.send(Progress::Note(format!("{}", style(warning).yellow())));
             }
         }
 
         if let Some(ref tx) = stream_tx_clone {
-            let _ = tx.send("\x04".to_string());
+            let _ = tx.send(Progress::Idle);
         }
 
         // 2. Commit this turn to memory on success
@@ -1094,8 +1063,30 @@ impl Engine {
         result
     }
 
+    /// Answer without the model. This is no example of its work, so it gets no quality label.
+    async fn answer_greeting(
+        &mut self,
+        input: &str,
+        answer: &str,
+        stream_tx: &Option<ProgressSender>,
+    ) -> Result<()> {
+        tracing::Span::current().record("output", answer);
+        self.session
+            .append(json!({"event": "user_input", "content": input}))?;
+        self.session
+            .append(json!({"event": "end_turn", "content": answer}))?;
+        self.global_messages
+            .push(json!({"role": "user", "content": input}));
+        self.global_messages
+            .push(json!({"role": "assistant", "content": answer}));
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(Progress::Text(answer.to_string()));
+        }
+        Ok(())
+    }
+
     /// Time, relevant memories and project facts for the current request.
-    fn turn_context(&mut self, input: &str, stream_tx: &Option<UnboundedSender<String>>) -> String {
+    fn turn_context(&mut self, input: &str, stream_tx: &Option<ProgressSender>) -> String {
         let mut out = format!(
             "Current time: {}\n",
             chrono::Local::now().format("%Y-%m-%d %H:%M")
@@ -1103,13 +1094,13 @@ impl Engine {
         let (Some(memory), Ok(workspace)) = (self.memory.as_mut(), std::env::current_dir()) else {
             return out;
         };
-        let send = |text: String| {
+        let send = |progress: Progress| {
             if let Some(tx) = stream_tx {
-                let _ = tx.send(text);
+                let _ = tx.send(progress);
             }
         };
-        send("\x02".to_string());
-        send("\x1b[SQuerying semantic memory...".to_string());
+        send(Progress::Busy);
+        send(Progress::Status("Querying semantic memory...".to_string()));
         let workspace = workspace.to_string_lossy();
         let ontology =
             crate::memory::ontology::format_prompt_context(&memory.db, &workspace, input, 8);
@@ -1119,11 +1110,11 @@ impl Engine {
         }
         match memory.search(input, &workspace, 5) {
             Ok(matches) if !matches.is_empty() => {
-                send(format!(
-                    "\x1b[T  {} Memory: Found {} relevant workspace memories",
+                send(Progress::Note(format!(
+                    "  {} Memory: Found {} relevant workspace memories",
                     style("◆").color256(81),
                     style(matches.len()).bold().color256(253),
-                ));
+                )));
                 out.push_str(
                     "Notes from earlier sessions in this workspace (may be outdated; check before relying on them):\n",
                 );
@@ -1134,10 +1125,10 @@ impl Engine {
                     ));
                 }
             }
-            Ok(_) => send(format!(
-                "\x1b[T  {} Memory: No matching memories found in workspace",
+            Ok(_) => send(Progress::Note(format!(
+                "  {} Memory: No matching memories found in workspace",
                 style("◇").color256(244)
-            )),
+            ))),
             Err(e) => tracing::warn!("Memory search failed: {e}"),
         }
         out
@@ -1147,7 +1138,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         input: &str,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         // Text of an answer that is arriving in several parts because of the output limit.
         let mut partial = String::new();
@@ -1163,8 +1154,8 @@ impl Engine {
             self.last_turn.steps = step;
             tracing::info!(step, max = self.max_iterations, "Agent step");
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
-                let _ = tx.send(format!("\x1b[SThinking (step {step})"));
+                let _ = tx.send(Progress::Busy);
+                let _ = tx.send(Progress::Status(format!("Thinking (step {step})")));
             }
             if step > 1
                 && let Some(news) = self.inbox.as_mut().and_then(|inbox| inbox())
@@ -1243,8 +1234,9 @@ impl Engine {
                             "You changed code but ran nothing afterwards. Check the change with the project's tests, build or a quick script, fix any problem, then give your final answer. If it cannot be checked here, say why.",
                         ));
                         if let Some(ref tx) = stream_tx {
-                            let _ =
-                                tx.send("\x1b[T\n  ● Asking for the change to be checked".into());
+                            let _ = tx.send(Progress::Note(
+                                "\n  ● Asking for the change to be checked".to_string(),
+                            ));
                         }
                         continue;
                     }
@@ -1259,7 +1251,7 @@ impl Engine {
             partial.clear();
             empty_replies = 0;
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x1b[R".to_string());
+                let _ = tx.send(Progress::Restart);
             }
             self.begin_checkpoint(&calls, input);
 
@@ -1315,7 +1307,7 @@ impl Engine {
 
             if let Some(reason) = denied {
                 if let Some(ref tx) = stream_tx {
-                    let _ = tx.send("\x03".to_string());
+                    let _ = tx.send(Progress::Idle);
                 }
                 anyhow::bail!("{reason}");
             }
@@ -1335,7 +1327,7 @@ impl Engine {
             }
 
             if self.enable_reflection && !failures.is_empty() {
-                self.reflect(&failures, &stream_tx).await;
+                self.reflect(input, &failures, &stream_tx).await;
             }
         }
 
@@ -1418,10 +1410,7 @@ impl Engine {
 
     /// Run the project's tests if code changed since they last passed. Returns what to tell the
     /// model if they fail.
-    async fn test_changes(
-        &mut self,
-        stream_tx: &Option<UnboundedSender<String>>,
-    ) -> Option<String> {
+    async fn test_changes(&mut self, stream_tx: &Option<ProgressSender>) -> Option<String> {
         let state = self.last_turn.verification;
         let verifier = self.verifier.as_ref()?;
         if !state.edited
@@ -1430,27 +1419,37 @@ impl Engine {
         {
             return None;
         }
-        let command = verifier.test_command(&self.last_turn.changed)?;
-        if let Some(tx) = stream_tx {
-            let _ = tx.send("\x02".to_string());
-            let _ = tx.send(format!("\x1b[SRunning {command}"));
-        }
-        let result = verifier.run_tests(&self.last_turn.changed).await?;
-        self.last_turn
-            .verification
-            .checked(result.passed, CheckKind::Test);
-        let mark = if result.passed {
-            style("✔ passed").green()
-        } else {
-            style("✘ failed").red()
-        };
-        self.scope.line(&format!("\n  {mark}: {command}"));
-        (!result.passed).then(|| {
-            format!(
+        let commands = verifier.test_commands(&self.last_turn.changed);
+        let mut all_ran = !commands.is_empty();
+        for command in commands {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(Progress::Busy);
+                let _ = tx.send(Progress::Status(format!("Running {command}")));
+            }
+            let Some(result) = verifier.run_tests(&command).await else {
+                all_ran = false;
+                continue;
+            };
+            let mark = if result.passed {
+                style("✔ passed").green()
+            } else {
+                style("✘ failed").red()
+            };
+            self.scope.line(&format!("\n  {mark}: {command}"));
+            if result.passed {
+                continue;
+            }
+            self.last_turn.verification.checked(false, CheckKind::Test);
+            return Some(format!(
                 "Helix ran the project's tests after your changes and they fail.\n$ {command}\n{}\n\nFix the cause, not the tests. If the failure is not related to your change, leave it and say so in your final answer.",
                 result.output
-            )
-        })
+            ));
+        }
+        // Only as good as the tests for every language that was changed.
+        if all_ran {
+            self.last_turn.verification.checked(true, CheckKind::Test);
+        }
+        None
     }
 
     /// Run the project's tests now, for `/verify`.
@@ -1458,16 +1457,26 @@ impl Engine {
         let changed = self.last_turn.changed.clone();
         let verifier = self.verifier.as_mut().context("Checks are not available")?;
         verifier.begin_turn().await;
-        let command = verifier
-            .test_command(&changed)
-            .or_else(|| verifier.any_test_command());
-        let command = command.context(
+        let mut commands = verifier.test_commands(&changed);
+        if commands.is_empty() {
+            commands.extend(verifier.any_test_command());
+        }
+        let mut passed: Option<verify::CheckResult> = None;
+        for command in &commands {
+            let result = verifier
+                .run(command)
+                .await
+                .with_context(|| format!("'{command}' could not run or found no tests"))?;
+            if !result.passed {
+                self.last_turn.verification.checked(false, CheckKind::Test);
+                return Ok(result);
+            }
+            passed = Some(result);
+        }
+        let mut result = passed.context(
             "No tests found. Set a command in config.toml:\n    [verify]\n    command = \"make check\"",
         )?;
-        let result = verifier
-            .run(&command)
-            .await
-            .with_context(|| format!("'{command}' could not run or found no tests"))?;
+        result.command = commands.join(", ");
         self.last_turn
             .verification
             .checked(result.passed, CheckKind::Test);
@@ -1524,12 +1533,11 @@ mod tests {
     }
 
     #[test]
-    fn test_greetings_cache_entries() {
-        assert!(!GREETINGS.is_empty());
-        let greetings_keys: Vec<&str> = GREETINGS.iter().map(|(q, _)| *q).collect();
-        assert!(greetings_keys.contains(&"hi"));
-        assert!(greetings_keys.contains(&"hello"));
-        assert!(greetings_keys.contains(&"who are you"));
+    fn only_a_greeting_alone_needs_no_model() {
+        assert!(greeting("Hi!").unwrap().starts_with("Hello"));
+        assert!(greeting("Who are you?").unwrap().contains("harness"));
+        assert_eq!(greeting("hi, fix the bug"), None);
+        assert_eq!(greeting(""), None);
     }
 
     #[test]

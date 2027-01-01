@@ -8,7 +8,7 @@
 //! Explicit / pinned user rules always take precedence over inferred habits.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OntologyEntity {
@@ -221,21 +221,36 @@ fn ensure_entity(db: &Connection, name: &str, scope: &str) -> Result<i64> {
     upsert_entity(db, "entity", name, name, scope, 70, "explicit", false)
 }
 
-pub fn set_pinned(db: &Connection, name: &str, pinned: bool) -> Result<bool> {
-    let changed = db.execute(
-        "UPDATE ontology_entities SET pinned = ?1, updated_at = CURRENT_TIMESTAMP WHERE name = ?2",
-        params![if pinned { 1 } else { 0 }, name.trim()],
-    )?;
-    Ok(changed > 0)
+/// The entity that `name` means in a workspace: its own, or else the global one.
+fn find_entity(db: &Connection, name: &str, workspace: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM ontology_entities WHERE name = ?1 AND scope IN (?2, 'global')
+             ORDER BY scope = ?2 DESC LIMIT 1",
+            params![name.trim(), workspace],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
-pub fn forget_entity(db: &Connection, name: &str) -> Result<bool> {
-    let _ = db.execute("PRAGMA foreign_keys = ON;", []);
-    let changed = db.execute(
-        "DELETE FROM ontology_entities WHERE name = ?1",
-        params![name.trim()],
+pub fn set_pinned(db: &Connection, name: &str, workspace: &str, pinned: bool) -> Result<bool> {
+    let Some(id) = find_entity(db, name, workspace)? else {
+        return Ok(false);
+    };
+    db.execute(
+        "UPDATE ontology_entities SET pinned = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+        params![pinned, id],
     )?;
-    Ok(changed > 0)
+    Ok(true)
+}
+
+pub fn forget_entity(db: &Connection, name: &str, workspace: &str) -> Result<bool> {
+    let Some(id) = find_entity(db, name, workspace)? else {
+        return Ok(false);
+    };
+    let _ = db.execute("PRAGMA foreign_keys = ON;", []);
+    db.execute("DELETE FROM ontology_entities WHERE id = ?1", params![id])?;
+    Ok(true)
 }
 
 pub fn clear_all(db: &Connection) -> Result<()> {
@@ -279,24 +294,22 @@ pub fn list_entities(db: &Connection, workspace_path: Option<&str>) -> Result<Ve
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-pub fn list_relations(db: &Connection, include_superseded: bool) -> Result<Vec<OntologyRelation>> {
-    let sql = if include_superseded {
+/// Relations between entities that are visible in a workspace: its own and global ones.
+pub fn list_relations(
+    db: &Connection,
+    workspace: &str,
+    include_superseded: bool,
+) -> Result<Vec<OntologyRelation>> {
+    let mut stmt = db.prepare(
         "SELECT r.id, s.name, r.relation, d.name, r.evidence, r.source_session, r.superseded_by IS NOT NULL
          FROM ontology_relations r
          JOIN ontology_entities s ON s.id = r.src_id
          JOIN ontology_entities d ON d.id = r.dst_id
-         ORDER BY r.id DESC"
-    } else {
-        "SELECT r.id, s.name, r.relation, d.name, r.evidence, r.source_session, 0
-         FROM ontology_relations r
-         JOIN ontology_entities s ON s.id = r.src_id
-         JOIN ontology_entities d ON d.id = r.dst_id
-         WHERE r.superseded_by IS NULL
-         ORDER BY r.id DESC"
-    };
-
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt.query_map([], |r| {
+         WHERE s.scope IN (?1, 'global') AND d.scope IN (?1, 'global')
+           AND (?2 OR r.superseded_by IS NULL)
+         ORDER BY r.id DESC",
+    )?;
+    let rows = stmt.query_map(params![workspace, include_superseded], |r| {
         Ok(OntologyRelation {
             id: r.get(0)?,
             src_name: r.get(1)?,
@@ -381,7 +394,7 @@ pub fn format_prompt_context(
         .collect();
     scored.sort_by_key(|scored| std::cmp::Reverse(scored.0));
 
-    let relations = list_relations(db, false).unwrap_or_default();
+    let relations = list_relations(db, workspace_path, false).unwrap_or_default();
     let active_rel_names: std::collections::HashSet<&str> = relations
         .iter()
         .flat_map(|r| [r.src_name.as_str(), r.dst_name.as_str()])
@@ -400,7 +413,7 @@ pub fn format_prompt_context(
         .map(|(_, e)| e)
         .collect();
 
-    if selected.is_empty() && relations.is_empty() {
+    if selected.is_empty() {
         return String::new();
     }
 
@@ -418,11 +431,7 @@ pub fn format_prompt_context(
             selected.iter().map(|e| e.name.as_str()).collect();
         let relevant_rels: Vec<&OntologyRelation> = relations
             .iter()
-            .filter(|r| {
-                names.is_empty()
-                    || names.contains(r.src_name.as_str())
-                    || names.contains(r.dst_name.as_str())
-            })
+            .filter(|r| names.contains(r.src_name.as_str()) || names.contains(r.dst_name.as_str()))
             .take(8)
             .collect();
         if !relevant_rels.is_empty() {
@@ -521,11 +530,11 @@ mod tests {
         )
         .unwrap();
 
-        let active = list_relations(&db, false).unwrap();
+        let active = list_relations(&db, "/repo/helix", false).unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].dst_name, "local-ontology");
 
-        let all = list_relations(&db, true).unwrap();
+        let all = list_relations(&db, "/repo/helix", true).unwrap();
         assert_eq!(all.len(), 2);
 
         let block = format_prompt_context(&db, "/repo/helix", "how does Helix store memory", 5);
@@ -552,10 +561,34 @@ mod tests {
         assert_eq!(stats(&db).entities, 1);
         assert_eq!(stats(&db).pinned_entities, 0);
 
-        assert!(set_pinned(&db, "cargo", true).unwrap());
+        assert!(set_pinned(&db, "cargo", "/repo", true).unwrap());
         assert_eq!(stats(&db).pinned_entities, 1);
 
-        assert!(forget_entity(&db, "cargo").unwrap());
+        assert!(forget_entity(&db, "cargo", "/repo").unwrap());
         assert_eq!(stats(&db).entities, 0);
+    }
+
+    #[test]
+    fn projects_do_not_see_or_change_each_others_facts() {
+        let db = setup();
+        let link = |from: &str, to: &str, workspace: &str| {
+            add_relation(&db, from, "uses", to, workspace, None, None, true).unwrap();
+        };
+        link("ClientA", "SecretVendor", "/a");
+        link("api", "x", "/a");
+        link("api", "y", "/b");
+
+        for query in ["api", "anything else", ""] {
+            let block = format_prompt_context(&db, "/b", query, 8);
+            assert!(!block.contains("SecretVendor"), "{block}");
+        }
+        assert!(format_prompt_context(&db, "/c", "", 8).is_empty());
+        assert_eq!(list_relations(&db, "/b", false).unwrap().len(), 1);
+
+        assert!(set_pinned(&db, "api", "/b", true).unwrap());
+        assert_eq!(stats(&db).pinned_entities, 1);
+        assert!(forget_entity(&db, "api", "/b").unwrap());
+        assert!(!forget_entity(&db, "api", "/b").unwrap());
+        assert_eq!(list_relations(&db, "/a", false).unwrap().len(), 2);
     }
 }

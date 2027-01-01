@@ -14,7 +14,7 @@ $Bold = "`e[1m"
 $NC = "`e[0m"
 
 Write-Host "${Blue}╭────────────────────────────────────────────────────────╮${NC}"
-Write-Host "${Blue}│${NC}    ${Bold}${Cyan}Helix - Autonomous Tool-Calling Agent CLI${NC}           ${Blue}│${NC}"
+Write-Host "${Blue}│${NC}    ${Bold}${Cyan}Helix - An Open AI Harness               ${NC}           ${Blue}│${NC}"
 Write-Host "${Blue}├────────────────────────────────────────────────────────┤${NC}"
 Write-Host "${Blue}│${NC}  Installing the latest precompiled Windows binary...   ${Blue}│${NC}"
 Write-Host "${Blue}╰────────────────────────────────────────────────────────╯${NC}`n"

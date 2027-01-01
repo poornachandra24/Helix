@@ -16,9 +16,9 @@ NC='\033[0m' # No Color
 
 # Print banner
 printf "${BLUE}╭────────────────────────────────────────────────────────╮${NC}\n"
-printf "${BLUE}│${NC}    ${BOLD}${CYAN}Helix - Autonomous Tool-Calling Agent CLI${NC}           ${BLUE}│${NC}\n"
+printf "${BLUE}│${NC}    ${BOLD}${CYAN}Helix - An Open AI Harness               ${NC}           ${BLUE}│${NC}\n"
 printf "${BLUE}├────────────────────────────────────────────────────────┤${NC}\n"
-printf "${BLUE}│${NC}  Installing the latest precompiled static binary...    ${BLUE}│${NC}\n"
+printf "${BLUE}│${NC}  Installing the latest precompiled binary...           ${BLUE}│${NC}\n"
 printf "${BLUE}╰────────────────────────────────────────────────────────╯${NC}\n\n"
 
 # Check dependencies

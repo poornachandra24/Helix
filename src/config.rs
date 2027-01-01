@@ -5,13 +5,15 @@
 
 use anyhow::{Context, Result};
 
-use dialoguer::{Confirm, Input, Password, Select, theme::ColorfulTheme};
 use directories::ProjectDirs;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+
+mod setup;
+pub use setup::interactive_setup;
 
 use crate::core::verify::VerifyConfig;
 use crate::tools::confine::ConfineConfig;
@@ -74,6 +76,32 @@ pub struct Provider {
     pub api_key: Option<String>,
     #[serde(default)]
     pub api_format: ApiFormat,
+}
+
+impl Provider {
+    /// A request for the models this provider offers, which also shows whether it answers.
+    pub fn list_models(
+        &self,
+        client: &Client,
+        timeout: std::time::Duration,
+    ) -> reqwest::RequestBuilder {
+        let base = self.base_url.trim_end_matches('/');
+        let path = match self.api_format {
+            ApiFormat::OpenAiCompatible => "/models",
+            ApiFormat::OllamaNative if base.ends_with("/api") => "/tags",
+            ApiFormat::OllamaNative => "/api/tags",
+        };
+        let url = if base.ends_with(path) {
+            base.to_string()
+        } else {
+            format!("{base}{path}")
+        };
+        let request = client.get(url).timeout(timeout);
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    }
 }
 
 impl fmt::Display for Provider {
@@ -148,7 +176,6 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    #[allow(dead_code)]
     pub fn get_active_provider(&self) -> Result<Provider> {
         self.providers
             .iter()
@@ -158,75 +185,38 @@ impl AppConfig {
     }
 
     pub async fn resolve_best_provider(&self, client: &Client) -> Provider {
-        // 1. If active_provider is not "auto", try to get it.
         if self.active_provider != "auto"
             && let Some(p) = self
                 .providers
                 .iter()
                 .find(|p| p.name == self.active_provider)
         {
-            tracing::info!("Probing active provider '{}' ({})", p.name, p.base_url);
-            if check_provider_health(client, p).await {
-                return p.clone();
-            } else {
-                tracing::warn!(
-                    "Active provider '{}' is offline. Proceeding anyway...",
-                    p.name
-                );
-                return p.clone();
+            if !check_provider_health(client, p).await {
+                tracing::warn!("Provider '{}' does not answer; trying it anyway", p.name);
             }
+            return p.clone();
         }
 
-        // 2. We are in "auto" mode. Probe all configured providers to find the best online candidate.
-        let mut candidates = Vec::new();
-        for p in &self.providers {
-            tracing::info!("Probing candidate '{}' ({})", p.name, p.base_url);
-            if check_provider_health(client, p).await {
-                candidates.push(p.clone());
-            }
-        }
-
-        if candidates.is_empty() {
-            // Absolutely everything is offline, fall back to active_provider config if possible
-            if let Some(p) = self
-                .providers
-                .iter()
-                .find(|p| p.name == self.active_provider)
-            {
-                return p.clone();
-            }
-            if !self.providers.is_empty() {
-                return self.providers[0].clone();
-            }
-            // Absolute fallback template
-            return Provider {
-                name: "Ollama (Local)".to_string(),
-                base_url: "http://localhost:11434".to_string(),
-                api_key: None,
-                api_format: ApiFormat::OllamaNative,
-            };
-        }
-
-        // 3. Sort candidates: local (localhost/127.0.0.1) first, local LAN next, cloud last
-        candidates.sort_by_key(|p| {
-            let url = p.base_url.to_lowercase();
-            if url.contains("localhost") || url.contains("127.0.0.1") || url.contains("::1") {
-                0
-            } else if url.contains("192.168.") || url.contains("10.") || url.contains("172.16.") {
-                1
-            } else {
-                2
-            }
-        });
-
-        let chosen = candidates[0].clone();
-        tracing::info!("Routed requests to '{}' ({})", chosen.name, chosen.base_url);
-        chosen
-    }
-
-    /// Response headroom with fallback default.
-    pub fn effective_headroom(&self) -> usize {
-        self.response_headroom.unwrap_or(2048)
+        // "auto": the closest provider that answers. All are asked at once, as each may time out.
+        let answers = self
+            .providers
+            .iter()
+            .map(|p| check_provider_health(client, p));
+        let answers = futures_util::future::join_all(answers).await;
+        let chosen = self
+            .providers
+            .iter()
+            .zip(answers)
+            .filter(|(_, answered)| *answered)
+            .map(|(provider, _)| provider)
+            .min_by_key(|provider| distance(&provider.base_url))
+            .or(self.providers.first());
+        chosen.cloned().unwrap_or_else(|| Provider {
+            name: "Ollama (Local)".to_string(),
+            base_url: "http://localhost:11434".to_string(),
+            api_key: None,
+            api_format: ApiFormat::OllamaNative,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -240,37 +230,10 @@ impl AppConfig {
 }
 
 pub async fn check_provider_health(client: &Client, provider: &Provider) -> bool {
-    let base = provider.base_url.trim_end_matches('/');
-    let url = match provider.api_format {
-        ApiFormat::OpenAiCompatible => {
-            if base.ends_with("/models") {
-                base.to_string()
-            } else {
-                format!("{}/models", base)
-            }
-        }
-        ApiFormat::OllamaNative => {
-            if base.ends_with("/api/tags") {
-                base.to_string()
-            } else if base.ends_with("/api") {
-                format!("{}/tags", base)
-            } else {
-                format!("{}/api/tags", base)
-            }
-        }
-    };
-    let mut req = client
-        .get(&url)
-        .timeout(std::time::Duration::from_millis(5000));
-    if let Some(key) = &provider.api_key {
-        req = req.bearer_auth(key);
-    }
-    match req.send().await {
-        Ok(resp) => {
-            resp.status().is_success() || resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        }
-        Err(_) => false,
-    }
+    let request = provider.list_models(client, std::time::Duration::from_secs(5));
+    request.send().await.is_ok_and(|response| {
+        response.status().is_success() || response.status() == reqwest::StatusCode::UNAUTHORIZED
+    })
 }
 
 pub fn get_config_dir() -> Result<PathBuf> {
@@ -364,784 +327,160 @@ pub fn normalize_ollama_cloud_providers(config: &mut AppConfig) -> bool {
     modified
 }
 
+/// Settings from environment variables, which take precedence over the file.
+struct Overrides {
+    openai: Option<String>,
+    openrouter: Option<String>,
+    anthropic: Option<String>,
+    ollama_cloud: Option<String>,
+    model: Option<String>,
+    base_url: Option<String>,
+    thinking: Option<String>,
+    context_window: Option<usize>,
+    headroom: Option<usize>,
+}
+
+impl Overrides {
+    fn from_env() -> Self {
+        let first = |names: &[&str]| {
+            names
+                .iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|value| !value.trim().is_empty())
+        };
+        let number = |names: &[&str]| first(names)?.trim().parse().ok();
+        Self {
+            openai: first(&["OPENAI_API_KEY"]),
+            openrouter: first(&["OPENROUTER_API_KEY"]),
+            anthropic: first(&["ANTHROPIC_API_KEY"]),
+            ollama_cloud: first(&["OLLAMA_API_KEY"]),
+            model: first(&["HELIX_MODEL"]),
+            base_url: first(&["HELIX_API_BASE", "OPENAI_BASE_URL"]),
+            thinking: first(&["HELIX_THINKING_LEVEL", "REASONING_EFFORT"]),
+            context_window: number(&["HELIX_CONTEXT_WINDOW"]),
+            headroom: number(&["HELIX_RESPONSE_HEADROOM", "HELIX_MAX_TOKENS"]),
+        }
+    }
+
+    fn any_key(&self) -> Option<&String> {
+        self.openai
+            .as_ref()
+            .or(self.openrouter.as_ref())
+            .or(self.anthropic.as_ref())
+            .or(self.ollama_cloud.as_ref())
+    }
+
+    fn apply_to(self, config: &mut AppConfig) {
+        let key = self.any_key().cloned();
+        let active = config.active_provider.clone();
+        if let Some(provider) = config.providers.iter_mut().find(|p| p.name == active) {
+            provider.base_url = self.base_url.unwrap_or(provider.base_url.clone());
+            provider.api_key = key.or(provider.api_key.take());
+        }
+        if let Some(model) = self.model {
+            config.active_model = model;
+        }
+        config.thinking_level = self.thinking.or(config.thinking_level.take());
+        config.context_window_override = self.context_window.or(config.context_window_override);
+        config.response_headroom = self.headroom.or(config.response_headroom);
+    }
+
+    /// A configuration from the environment alone.
+    fn into_config(self) -> AppConfig {
+        let key = self.any_key().cloned();
+        let (name, url, key, model) = if let Some(url) = &self.base_url {
+            ("Custom", url.as_str(), key, "gpt-4o")
+        } else if let Some(key) = self.ollama_cloud {
+            let url = "https://ollama.com/v1";
+            ("Ollama Cloud", url, Some(key), "gemma4:31b")
+        } else if self.openrouter.is_none()
+            && let Some(key) = self.openai
+        {
+            ("OpenAI", "https://api.openai.com/v1", Some(key), "gpt-4o")
+        } else if let Some(key) = self.openrouter.or(self.anthropic) {
+            let url = "https://openrouter.ai/api/v1";
+            ("OpenRouter", url, Some(key), "anthropic/claude-3.7-sonnet")
+        } else {
+            ("Ollama (Local)", "http://localhost:11434", None, "llama3.2")
+        };
+        let api_format = match name {
+            "Ollama (Local)" => ApiFormat::OllamaNative,
+            _ => ApiFormat::OpenAiCompatible,
+        };
+        AppConfig {
+            providers: vec![Provider {
+                name: name.to_string(),
+                base_url: url.to_string(),
+                api_key: key,
+                api_format,
+            }],
+            active_provider: name.to_string(),
+            active_model: self.model.unwrap_or_else(|| model.to_string()),
+            context_window_override: self.context_window,
+            response_headroom: self.headroom.or(Some(2048)),
+            thinking_level: self.thinking,
+            ..AppConfig::default()
+        }
+    }
+}
+
+/// The saved configuration, else one from the environment, else ask the user.
 pub fn load_config() -> Result<AppConfig> {
     use std::io::IsTerminal;
-    let is_terminal = std::io::stdin().is_terminal();
-
-    // Check for environment-based configuration overrides (vital for Harbor/CI/headless benchmarks)
-    let env_openai = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_openrouter = std::env::var("OPENROUTER_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_anthropic = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_ollama_cloud = std::env::var("OLLAMA_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_model = std::env::var("HELIX_MODEL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_base_url = std::env::var("HELIX_API_BASE")
-        .or_else(|_| std::env::var("OPENAI_BASE_URL"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_thinking = std::env::var("HELIX_THINKING_LEVEL")
-        .or_else(|_| std::env::var("REASONING_EFFORT"))
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_context_window = std::env::var("HELIX_CONTEXT_WINDOW")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok());
-    let env_headroom = std::env::var("HELIX_RESPONSE_HEADROOM")
-        .or_else(|_| std::env::var("HELIX_MAX_TOKENS"))
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok());
-
-    let is_non_interactive = !is_terminal
-        || std::env::var("NON_INTERACTIVE").is_ok()
-        || std::env::var("HELIX_YES").is_ok()
-        || std::env::var("CI").is_ok();
+    let overrides = Overrides::from_env();
 
     let config_file = get_config_dir()?.join("config.toml");
     if config_file.exists() {
         // Files written by older versions were readable by other users.
         restrict(&config_file, 0o600);
         let content = fs::read_to_string(&config_file)?;
-        {
-            // Never fall back to defaults here: that would silently drop the user's deny rules
-            // and sandbox choice.
-            let mut config: AppConfig = toml::from_str(&content).map_err(|e| {
-                anyhow::anyhow!("Invalid configuration in {}: {e}", config_file.display())
-            })?;
-            if let Some(ref m) = env_model {
-                config.active_model = m.clone();
-            }
-            if let Some(ref base) = env_base_url
-                && let Some(p) = config
-                    .providers
-                    .iter_mut()
-                    .find(|p| p.name == config.active_provider)
-            {
-                p.base_url = base.clone();
-            }
-            if let Some(key) = env_openai
-                .as_ref()
-                .or(env_openrouter.as_ref())
-                .or(env_anthropic.as_ref())
-                .or(env_ollama_cloud.as_ref())
-                && let Some(p) = config
-                    .providers
-                    .iter_mut()
-                    .find(|p| p.name == config.active_provider)
-            {
-                p.api_key = Some(key.clone());
-            }
-            if let Some(ref th) = env_thinking {
-                config.thinking_level = Some(th.clone());
-            }
-            if let Some(cw) = env_context_window {
-                config.context_window_override = Some(cw);
-            }
-            if let Some(rh) = env_headroom {
-                config.response_headroom = Some(rh);
-            }
-            if normalize_ollama_cloud_providers(&mut config) {
-                let _ = config.save();
-            }
-            return Ok(config);
+        // Never fall back to defaults here: that would silently drop the user's deny rules
+        // and sandbox choice.
+        let mut config: AppConfig = toml::from_str(&content).map_err(|e| {
+            anyhow::anyhow!("Invalid configuration in {}: {e}", config_file.display())
+        })?;
+        overrides.apply_to(&mut config);
+        if normalize_ollama_cloud_providers(&mut config) {
+            let _ = config.save();
         }
+        return Ok(config);
     }
 
-    if is_non_interactive
-        || env_openai.is_some()
-        || env_openrouter.is_some()
-        || env_anthropic.is_some()
-        || env_ollama_cloud.is_some()
-        || env_base_url.is_some()
-    {
-        let (provider_name, base_url, api_key, default_model, format) =
-            if let Some(base) = env_base_url {
-                let key = env_openai
-                    .or(env_openrouter)
-                    .or(env_anthropic)
-                    .or(env_ollama_cloud);
-                (
-                    "Custom",
-                    base,
-                    key,
-                    env_model.unwrap_or_else(|| "gpt-4o".to_string()),
-                    ApiFormat::OpenAiCompatible,
-                )
-            } else if let Some(key) = env_ollama_cloud {
-                (
-                    "Ollama Cloud",
-                    "https://ollama.com/v1".to_string(),
-                    Some(key),
-                    env_model.unwrap_or_else(|| "gemma4:31b".to_string()),
-                    ApiFormat::OpenAiCompatible,
-                )
-            } else if let Some(key) = env_openrouter {
-                (
-                    "OpenRouter",
-                    "https://openrouter.ai/api/v1".to_string(),
-                    Some(key),
-                    env_model.unwrap_or_else(|| "anthropic/claude-3.7-sonnet".to_string()),
-                    ApiFormat::OpenAiCompatible,
-                )
-            } else if let Some(key) = env_openai {
-                (
-                    "OpenAI",
-                    "https://api.openai.com/v1".to_string(),
-                    Some(key),
-                    env_model.unwrap_or_else(|| "gpt-4o".to_string()),
-                    ApiFormat::OpenAiCompatible,
-                )
-            } else if let Some(key) = env_anthropic {
-                (
-                    "OpenRouter",
-                    "https://openrouter.ai/api/v1".to_string(),
-                    Some(key),
-                    env_model.unwrap_or_else(|| "anthropic/claude-3.7-sonnet".to_string()),
-                    ApiFormat::OpenAiCompatible,
-                )
-            } else {
-                (
-                    "Ollama (Local)",
-                    "http://localhost:11434".to_string(),
-                    None,
-                    env_model.unwrap_or_else(|| "llama3.2".to_string()),
-                    ApiFormat::OllamaNative,
-                )
-            };
-
-        let auto_config = AppConfig {
-            providers: vec![Provider {
-                name: provider_name.to_string(),
-                base_url,
-                api_key,
-                api_format: format,
-            }],
-            active_provider: provider_name.to_string(),
-            active_model: default_model,
-            context_window_override: env_context_window,
-            response_headroom: env_headroom.or(Some(2048)),
-            thinking_level: env_thinking,
-            ..AppConfig::default()
-        };
-        return Ok(auto_config);
+    let nobody_to_ask = !std::io::stdin().is_terminal()
+        || ["NON_INTERACTIVE", "HELIX_YES", "CI"]
+            .iter()
+            .any(|name| std::env::var(name).is_ok());
+    if nobody_to_ask || overrides.any_key().is_some() || overrides.base_url.is_some() {
+        return Ok(overrides.into_config());
     }
-
-    use owo_colors::OwoColorize;
-    println!();
-    println!("{}", "   ██╗  ██╗███████╗██╗     ██╗██╗  ██╗".cyan().bold());
-    println!("{}", "   ██║  ██║██╔════╝██║     ██║╚██╗██╔╝".cyan().bold());
-    println!("{}", "   ███████║█████╗  ██║     ██║ ╚███╔╝ ".cyan().bold());
-    println!("{}", "   ██╔══██║██╔══╝  ██║     ██║ ██╔██╗ ".cyan().bold());
-    println!("{}", "   ██║  ██║███████╗███████╗██║██╔╝ ██╗".cyan().bold());
-    println!("{}", "   ╚═╝  ╚═╝╚══════╝╚══════╝╚═╝╚═╝  ╚═╝".cyan().bold());
-    println!();
-    println!("  {}", "⚙️  Helix Setup Wizard".bold().cyan());
-    println!("  {}", "─────────────────────────────────────────".dimmed());
-    println!("  Let's configure your primary provider and model.");
-    println!();
-
-    interactive_setup(None)
+    setup::first_run()
 }
 
-/// Provider templates: (display name, base_url, api_key_required, default_model, format)
-const PROVIDER_TEMPLATES: &[(&str, &str, bool, &str, ApiFormat)] = &[
-    (
-        "Ollama (Local)",
-        "http://localhost:11434",
-        false,
-        "llama3.2",
-        ApiFormat::OllamaNative,
-    ),
-    (
-        "Ollama Cloud",
-        "https://ollama.com/v1",
-        true,
-        "gemma4:31b",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "OpenRouter",
-        "https://openrouter.ai/api/v1",
-        true,
-        "anthropic/claude-3.5-sonnet",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "DeepSeek",
-        "https://api.deepseek.com/v1",
-        true,
-        "deepseek-chat",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "OpenAI",
-        "https://api.openai.com/v1",
-        true,
-        "gpt-4o",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "Groq",
-        "https://api.groq.com/openai/v1",
-        true,
-        "llama3-8b-8192",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "Gemini",
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        true,
-        "gemini-2.5-flash",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "vLLM (Local)",
-        "http://localhost:8000/v1",
-        false,
-        "meta-llama/Llama-3-8b",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "Anthropic (via LiteLLM proxy)",
-        "http://localhost:4000/v1",
-        false,
-        "claude-3-haiku-20240307",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "Custom (OpenAI-compatible)",
-        "",
-        false,
-        "",
-        ApiFormat::OpenAiCompatible,
-    ),
-    (
-        "Custom (Ollama native)",
-        "",
-        false,
-        "",
-        ApiFormat::OllamaNative,
-    ),
-];
-
-fn validate_provider_connectivity(provider: &Provider) {
-    let provider = provider.clone();
-    let _ = std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(_) => return,
-        };
-        rt.block_on(async {
-            let client = Client::new();
-            if !check_provider_health(&client, &provider).await {
-                println!();
-                println!("  ⚠️  {}", console::style("Connection/Auth Warning:").yellow().bold());
-                println!("     Could not establish a successful connection to: {}", provider.base_url);
-                if provider.name == "Ollama Cloud" {
-                    println!("     For Ollama Cloud, please verify you have:");
-                    println!("       1. Created an account on https://ollama.com");
-                    println!("       2. Generated an API key from your profile settings");
-                    println!("       3. Entered this key during the setup prompt or set it in your config.toml");
-                } else if provider.name == "Ollama (Local)" {
-                    println!("     Please verify that your local Ollama instance is running.");
-                    println!("     If you are running Helix inside a Docker container, 'localhost' points to the container.");
-                    println!("     To connect to your host machine's Ollama, use:");
-                    println!("       - Linux: http://172.17.0.1:11434");
-                    println!("       - macOS/Windows: http://host.docker.internal:11434");
-                }
-                println!();
-            }
-        });
-    }).join();
+/// 0 for this machine, 1 for the local network, 2 for everything else.
+fn distance(url: &str) -> u8 {
+    let host = reqwest::Url::parse(url).ok();
+    let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or("");
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => 0,
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_private() => 1,
+        Err(_) if host == "localhost" => 0,
+        _ => 2,
+    }
 }
 
-pub fn interactive_setup(existing: Option<AppConfig>) -> Result<AppConfig> {
-    let mut config = existing.unwrap_or_else(|| AppConfig {
-        providers: vec![],
-        active_provider: String::new(),
-        active_model: String::new(),
-        response_headroom: None,
-        ..AppConfig::default()
-    });
-
-    loop {
-        let main_menu = vec![
-            format!(
-                "Edit active provider: {} ({})",
-                config.active_provider, config.active_model
-            ),
-            "Add / Configure a new provider from template".to_string(),
-            format!(
-                "Change sandbox execution mode (currently: {:?})",
-                config.sandbox_mode
-            ),
-            format!(
-                "Change thinking level (currently: {})",
-                config.thinking_level.as_deref().unwrap_or("not set")
-            ),
-            format!(
-                "Change context window override (currently: {})",
-                config
-                    .context_window_override
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string())
-            ),
-            format!(
-                "Change response headroom (currently: {})",
-                config
-                    .response_headroom
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "none".to_string())
-            ),
-            format!(
-                "Configure Logfire telemetry (currently: {}, token: {})",
-                if config.enable_telemetry {
-                    "enabled"
-                } else {
-                    "disabled"
-                },
-                if config.logfire_token.is_some() {
-                    "saved"
-                } else {
-                    "none"
-                }
-            ),
-            "Exit configuration".to_string(),
-        ];
-
-        let choice = Select::with_theme(&ColorfulTheme::default())
-            .with_prompt("Helix CLI Configuration Menu")
-            .default(0)
-            .items(&main_menu)
-            .interact()?;
-
-        match choice {
-            0 => {
-                let active_p_name = config.active_provider.clone();
-                let existing_provider = config
-                    .providers
-                    .iter()
-                    .find(|p| p.name == active_p_name)
-                    .cloned();
-                if let Some(mut ep) = existing_provider {
-                    let base_url: String = Input::with_theme(&ColorfulTheme::default())
-                        .with_prompt("Base URL (type 'back' to cancel)")
-                        .default(ep.base_url.clone())
-                        .interact_text()?;
-                    if base_url.trim().eq_ignore_ascii_case("back") {
-                        continue;
-                    }
-
-                    let api_key = if let Some(ref current_key) = ep.api_key {
-                        let confirm = Confirm::with_theme(&ColorfulTheme::default())
-                            .with_prompt("Keep existing API Key?")
-                            .default(true)
-                            .interact()?;
-                        if confirm {
-                            Some(current_key.clone())
-                        } else {
-                            let key: String = Password::with_theme(&ColorfulTheme::default())
-                                .with_prompt("New API Key (Enter to skip)")
-                                .allow_empty_password(true)
-                                .interact()?;
-                            if key.trim().is_empty() {
-                                None
-                            } else {
-                                Some(key)
-                            }
-                        }
-                    } else {
-                        let key: String = Password::with_theme(&ColorfulTheme::default())
-                            .with_prompt("API Key (Enter to skip)")
-                            .allow_empty_password(true)
-                            .interact()?;
-                        if key.trim().is_empty() {
-                            None
-                        } else {
-                            Some(key)
-                        }
-                    };
-
-                    let model_name: String = Input::with_theme(&ColorfulTheme::default())
-                        .with_prompt("Model Name (type 'back' to cancel)")
-                        .default(config.active_model.clone())
-                        .interact_text()?;
-                    if model_name.trim().eq_ignore_ascii_case("back") {
-                        continue;
-                    }
-
-                    ep.base_url = base_url;
-                    ep.api_key = api_key;
-                    config.active_model = model_name;
-
-                    config.providers.retain(|p| p.name != ep.name);
-                    config.providers.push(ep.clone());
-                    config.save()?;
-                    println!("\nConfiguration updated and saved!");
-                    validate_provider_connectivity(&ep);
-                } else {
-                    println!("No active provider configured yet.");
-                }
-            }
-            1 => {
-                let mut selections: Vec<String> =
-                    PROVIDER_TEMPLATES.iter().map(|p| p.0.to_string()).collect();
-                selections.push("< Back to main menu".to_string());
-
-                let selection = Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Choose a Provider Template")
-                    .default(0)
-                    .items(&selections)
-                    .interact()?;
-
-                if selection == PROVIDER_TEMPLATES.len() {
-                    continue;
-                }
-
-                let (name, default_url, needs_key, default_model, format) =
-                    &PROVIDER_TEMPLATES[selection];
-                let name = name.to_string();
-
-                let matching_provider = config.providers.iter().find(|p| p.name == name);
-                let prepop_url = matching_provider
-                    .map(|p| p.base_url.clone())
-                    .unwrap_or_else(|| default_url.to_string());
-                let prepop_model = matching_provider
-                    .map(|_| config.active_model.clone())
-                    .unwrap_or_else(|| default_model.to_string());
-
-                let base_url: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Base URL (type 'back' to cancel)")
-                    .default(prepop_url)
-                    .interact_text()?;
-                if base_url.trim().eq_ignore_ascii_case("back") {
-                    continue;
-                }
-
-                let env_var_name = match name.as_str() {
-                    "OpenAI" => Some("OPENAI_API_KEY"),
-                    "OpenRouter" => Some("OPENROUTER_API_KEY"),
-                    "DeepSeek" => Some("DEEPSEEK_API_KEY"),
-                    "Groq" => Some("GROQ_API_KEY"),
-                    "Gemini" => Some("GEMINI_API_KEY"),
-                    "Ollama Cloud" => Some("OLLAMA_API_KEY"),
-                    _ => None,
-                };
-
-                let api_key = if *needs_key {
-                    let mut key_val = None;
-                    if let Some(env_var) = env_var_name {
-                        let env_val = std::env::var(env_var).ok().filter(|v| !v.trim().is_empty());
-                        if let Some(val) = env_val {
-                            let confirm = Confirm::with_theme(&ColorfulTheme::default())
-                                .with_prompt(format!(
-                                    "Detected API key in env ({}). Use it?",
-                                    env_var
-                                ))
-                                .default(true)
-                                .interact()?;
-                            if confirm {
-                                key_val = Some(val);
-                            }
-                        }
-                    }
-
-                    if key_val.is_none() {
-                        if let Some(k) = matching_provider.and_then(|p| p.api_key.as_ref()) {
-                            let confirm = Confirm::with_theme(&ColorfulTheme::default())
-                                .with_prompt("Reuse existing API key for this provider?")
-                                .default(true)
-                                .interact()?;
-                            if confirm {
-                                key_val = Some(k.clone());
-                            }
-                        }
-                        if key_val.is_none() {
-                            let key: String = Password::with_theme(&ColorfulTheme::default())
-                                .with_prompt(format!("API Key for {}", name))
-                                .interact()?;
-                            key_val = Some(key);
-                        }
-                    }
-                    key_val
-                } else {
-                    let key: String = Password::with_theme(&ColorfulTheme::default())
-                        .with_prompt(format!("API Key for {} (Enter to skip)", name))
-                        .allow_empty_password(true)
-                        .interact()?;
-                    if key.trim().is_empty() {
-                        None
-                    } else {
-                        Some(key)
-                    }
-                };
-
-                let model_name: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Model Name (type 'back' to cancel)")
-                    .default(prepop_model)
-                    .interact_text()?;
-                if model_name.trim().eq_ignore_ascii_case("back") {
-                    continue;
-                }
-
-                let provider = Provider {
-                    name: name.clone(),
-                    base_url,
-                    api_key,
-                    api_format: format.clone(),
-                };
-
-                config.providers.retain(|p| p.name != provider.name);
-                config.providers.push(provider.clone());
-                config.active_provider = provider.name.clone();
-                config.active_model = model_name;
-
-                config.save()?;
-                println!("\nConfiguration updated and saved!");
-                validate_provider_connectivity(&provider);
-            }
-            2 => {
-                let modes = vec!["local", "docker", "wasm", "worktree", "< Back to main menu"];
-                let default_sel = match config.sandbox_mode {
-                    SandboxMode::Local => 0,
-                    SandboxMode::Docker => 1,
-                    SandboxMode::Wasm => 2,
-                    SandboxMode::Worktree => 3,
-                    SandboxMode::SSH => 0, // not implemented
-                };
-                let selection = Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Select Sandbox Execution Mode")
-                    .default(default_sel)
-                    .items(&modes)
-                    .interact()?;
-                if selection == 4 {
-                    continue;
-                }
-                config.sandbox_mode = match selection {
-                    0 => SandboxMode::Local,
-                    1 => SandboxMode::Docker,
-                    2 => SandboxMode::Wasm,
-                    _ => SandboxMode::Worktree,
-                };
-                config.save()?;
-                println!("\nSandbox mode updated to {:?}", config.sandbox_mode);
-            }
-            3 => {
-                let levels = vec![
-                    "off",
-                    "low",
-                    "medium",
-                    "high",
-                    "Custom (enter budget)",
-                    "< Back to main menu",
-                ];
-                let default_sel = match config.thinking_level.as_deref().unwrap_or("off") {
-                    "off" | "disabled" => 0,
-                    "low" => 1,
-                    "medium" => 2,
-                    "high" => 3,
-                    _ => 4,
-                };
-                let selection = Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Select model reasoning effort / thinking budget")
-                    .default(default_sel)
-                    .items(&levels)
-                    .interact()?;
-                if selection == 5 {
-                    continue;
-                }
-
-                let val = match selection {
-                    0 => Some("off".to_string()),
-                    1 => Some("low".to_string()),
-                    2 => Some("medium".to_string()),
-                    3 => Some("high".to_string()),
-                    _ => {
-                        let budget: String = Input::with_theme(&ColorfulTheme::default())
-                            .with_prompt("Enter custom token budget (type 'back' to cancel)")
-                            .interact_text()?;
-                        if budget.trim().eq_ignore_ascii_case("back") {
-                            continue;
-                        }
-                        Some(budget)
-                    }
-                };
-                config.thinking_level = val;
-                config.save()?;
-                println!("\nThinking level updated to {:?}", config.thinking_level);
-            }
-            4 => {
-                let current = config
-                    .context_window_override
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
-                let val_str: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt(
-                        "Enter context window override in tokens (Enter to clear, type 'back' to cancel)",
-                    )
-                    .default(current)
-                    .allow_empty(true)
-                    .interact_text()?;
-                if val_str.trim().eq_ignore_ascii_case("back") {
-                    continue;
-                }
-
-                let val = if val_str.trim().is_empty() {
-                    None
-                } else {
-                    val_str.trim().parse::<usize>().ok()
-                };
-                config.context_window_override = val;
-                config.save()?;
-                println!("\nContext window override updated!");
-            }
-            5 => {
-                let current = config
-                    .response_headroom
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
-                let val_str: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt(
-                        "Enter response headroom in tokens (Enter to clear, type 'back' to cancel)",
-                    )
-                    .default(current)
-                    .allow_empty(true)
-                    .interact_text()?;
-                if val_str.trim().eq_ignore_ascii_case("back") {
-                    continue;
-                }
-
-                let val = if val_str.trim().is_empty() {
-                    None
-                } else {
-                    val_str.trim().parse::<usize>().ok()
-                };
-                config.response_headroom = val;
-                config.save()?;
-                println!("\nResponse headroom updated!");
-            }
-            6 => {
-                let tele_menu = vec![
-                    format!(
-                        "Toggle telemetry (currently: {})",
-                        if config.enable_telemetry {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        }
-                    ),
-                    format!(
-                        "Set / Update Logfire token (currently: {})",
-                        if let Some(ref t) = config.logfire_token {
-                            let masked = if t.len() > 8 {
-                                format!("{}***{}", &t[..4], &t[t.len() - 4..])
-                            } else {
-                                "***".to_string()
-                            };
-                            format!("saved [{}]", masked)
-                        } else {
-                            "not set".to_string()
-                        }
-                    ),
-                    "< Back to main menu".to_string(),
-                ];
-
-                let tele_choice = Select::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Logfire Observability & Tracing")
-                    .default(0)
-                    .items(&tele_menu)
-                    .interact()?;
-
-                match tele_choice {
-                    0 => {
-                        let new_state = !config.enable_telemetry;
-                        if new_state && config.logfire_token.is_none() {
-                            let token_input: String =
-                                Password::with_theme(&ColorfulTheme::default())
-                                    .with_prompt("Enter your Logfire write token (empty to cancel)")
-                                    .allow_empty_password(true)
-                                    .interact()?;
-                            let trimmed = token_input.trim();
-                            if !trimmed.is_empty() {
-                                config.logfire_token = Some(trimmed.to_string());
-                                config.enable_telemetry = true;
-                                if let Some(mgr) = crate::core::TelemetryManager::global() {
-                                    let _ = mgr.enable(trimmed);
-                                }
-                                config.save()?;
-                                println!("\n✔ Logfire token saved. Telemetry is now enabled.");
-                            } else {
-                                println!("\nTelemetry remains disabled (token is required).");
-                            }
-                        } else {
-                            config.enable_telemetry = new_state;
-                            if let Some(mgr) = crate::core::TelemetryManager::global() {
-                                if new_state {
-                                    if let Some(ref tok) = config.logfire_token {
-                                        let _ = mgr.enable(tok);
-                                    }
-                                } else {
-                                    let _ = mgr.disable();
-                                }
-                            }
-                            config.save()?;
-                            println!(
-                                "\n✔ Telemetry {}",
-                                if config.enable_telemetry {
-                                    "enabled"
-                                } else {
-                                    "disabled"
-                                }
-                            );
-                        }
-                    }
-                    1 => {
-                        let token_input: String = Password::with_theme(&ColorfulTheme::default())
-                            .with_prompt("Enter new Logfire write token (empty to clear)")
-                            .allow_empty_password(true)
-                            .interact()?;
-                        let trimmed = token_input.trim();
-                        if trimmed.is_empty() {
-                            config.logfire_token = None;
-                            config.enable_telemetry = false;
-                            if let Some(mgr) = crate::core::TelemetryManager::global() {
-                                let _ = mgr.disable();
-                            }
-                            config.save()?;
-                            println!("\n✔ Logfire token cleared. Telemetry disabled.");
-                        } else {
-                            config.logfire_token = Some(trimmed.to_string());
-                            if config.enable_telemetry
-                                && let Some(mgr) = crate::core::TelemetryManager::global()
-                            {
-                                let _ = mgr.enable(trimmed);
-                            }
-                            config.save()?;
-                            println!("\n✔ Logfire token updated in config.");
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {
-                println!("Exiting configuration menu.");
-                break;
-            }
-        }
+/// Enough of a secret to recognize it.
+pub fn mask(secret: &str) -> String {
+    let chars: Vec<char> = secret.chars().collect();
+    if chars.len() <= 8 {
+        return "***".to_string();
     }
-
-    Ok(config)
+    let part = |range: &[char]| range.iter().collect::<String>();
+    format!(
+        "{}***{}",
+        part(&chars[..4]),
+        part(&chars[chars.len() - 4..])
+    )
 }
 
 /// Switch to a pre-configured provider by name (no password re-entry).
@@ -1233,6 +572,150 @@ mod tests {
             deserialized.logfire_token.as_deref(),
             Some("logfire_test_token_12345")
         );
+    }
+
+    #[test]
+    fn secrets_are_masked_by_characters() {
+        assert_eq!(mask("short"), "***");
+        assert_eq!(mask("abcd1234efgh"), "abcd***efgh");
+        assert_eq!(mask("äöüß12345678"), "äöüß***5678");
+    }
+
+    #[test]
+    fn providers_are_ordered_by_distance() {
+        for url in [
+            "http://localhost:1/v1",
+            "http://127.0.0.1",
+            "http://[::1]:8000",
+        ] {
+            assert_eq!(distance(url), 0, "{url}");
+        }
+        for url in [
+            "http://192.168.1.2",
+            "http://10.0.0.1:1",
+            "http://172.20.0.1",
+        ] {
+            assert_eq!(distance(url), 1, "{url}");
+        }
+        for url in [
+            "https://api.example.com/v10.1",
+            "https://8.8.8.8",
+            "nonsense",
+        ] {
+            assert_eq!(distance(url), 2, "{url}");
+        }
+    }
+
+    fn overrides() -> Overrides {
+        Overrides {
+            openai: None,
+            openrouter: None,
+            anthropic: None,
+            ollama_cloud: None,
+            model: None,
+            base_url: None,
+            thinking: None,
+            context_window: None,
+            headroom: None,
+        }
+    }
+
+    #[test]
+    fn the_environment_alone_is_enough() {
+        let key = || Some("k".to_string());
+        let config = overrides().into_config();
+        assert_eq!(config.active_provider, "Ollama (Local)");
+        assert_eq!(config.providers[0].api_format, ApiFormat::OllamaNative);
+
+        let named = |o: Overrides| o.into_config().active_provider;
+        let o = overrides;
+        assert_eq!(
+            named(Overrides {
+                openai: key(),
+                ..o()
+            }),
+            "OpenAI"
+        );
+        assert_eq!(
+            named(Overrides {
+                anthropic: key(),
+                ..o()
+            }),
+            "OpenRouter"
+        );
+        let both = Overrides {
+            openai: key(),
+            openrouter: key(),
+            ..o()
+        };
+        assert_eq!(named(both), "OpenRouter");
+        let cloud = Overrides {
+            ollama_cloud: key(),
+            openai: key(),
+            ..o()
+        };
+        assert_eq!(named(cloud), "Ollama Cloud");
+
+        let custom = Overrides {
+            base_url: Some("http://proxy/v1".into()),
+            anthropic: key(),
+            model: Some("m".into()),
+            ..o()
+        };
+        let config = custom.into_config();
+        let provider = &config.providers[0];
+        assert_eq!(
+            (provider.name.as_str(), &provider.api_key),
+            ("Custom", &key())
+        );
+        assert_eq!(config.active_model, "m");
+    }
+
+    #[test]
+    fn the_environment_overrides_only_what_it_names() {
+        let saved = Overrides {
+            openai: Some("old".into()),
+            ..overrides()
+        }
+        .into_config();
+        let mut config = saved.clone();
+        overrides().apply_to(&mut config);
+        assert_eq!(config.providers[0].api_key.as_deref(), Some("old"));
+        assert_eq!(config.active_model, saved.active_model);
+
+        let changed = Overrides {
+            openai: Some("new".into()),
+            thinking: Some("low".into()),
+            ..overrides()
+        };
+        changed.apply_to(&mut config);
+        assert_eq!(config.providers[0].api_key.as_deref(), Some("new"));
+        assert_eq!(config.providers[0].base_url, saved.providers[0].base_url);
+        assert_eq!(config.thinking_level.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn models_are_listed_at_the_right_address() {
+        let client = Client::new();
+        let url = |base: &str, api_format| {
+            let provider = Provider {
+                name: "p".into(),
+                base_url: base.into(),
+                api_key: None,
+                api_format,
+            };
+            let request = provider.list_models(&client, std::time::Duration::from_secs(1));
+            request.build().unwrap().url().to_string()
+        };
+        use ApiFormat::{OllamaNative, OpenAiCompatible};
+        assert_eq!(url("http://h/v1/", OpenAiCompatible), "http://h/v1/models");
+        assert_eq!(
+            url("http://h/v1/models", OpenAiCompatible),
+            "http://h/v1/models"
+        );
+        for base in ["http://h", "http://h/api", "http://h/api/tags"] {
+            assert_eq!(url(base, OllamaNative), "http://h/api/tags", "{base}");
+        }
     }
 
     #[test]

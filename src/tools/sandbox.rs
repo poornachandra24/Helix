@@ -101,6 +101,7 @@ impl SandboxBackend for LocalSandbox {
             command
         };
         command.current_dir(plain(self.base_dir.clone()));
+        worktree::ignore_outer_repository(command.as_std_mut());
         // Python trusts a bytecode file if the source has the same size and second of change, which
         // edits by an agent can easily have.
         command.env("PYTHONDONTWRITEBYTECODE", "1");
@@ -164,9 +165,7 @@ fn container_is_running(name: &str) -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
-pub struct DockerSandbox {
-    container_workspace: String,
-}
+pub struct DockerSandbox {}
 
 impl Default for DockerSandbox {
     fn default() -> Self {
@@ -176,9 +175,7 @@ impl Default for DockerSandbox {
 
 impl DockerSandbox {
     pub fn new() -> Self {
-        Self {
-            container_workspace: "/workspace".to_string(),
-        }
+        Self {}
     }
 
     fn get_container_name(&self) -> String {
@@ -284,26 +281,8 @@ impl DockerSandbox {
 
     fn translate_path(&self, path: &str) -> Result<PathBuf> {
         let current_dir = std::env::current_dir()?;
-        let target = Path::new(path);
-
-        if target.is_absolute() && target.starts_with(&current_dir) {
-            return resolve_and_validate_path(&current_dir, path);
-        }
-
-        let path_str = path.replace('\\', "/");
-        let path_to_validate = if path_str.starts_with(&self.container_workspace) {
-            path_str
-                .strip_prefix(&self.container_workspace)
-                .unwrap_or(&path_str)
-                .to_string()
-        } else if path_str.starts_with('/') {
-            path_str.strip_prefix('/').unwrap_or(&path_str).to_string()
-        } else {
-            path.to_string()
-        };
-
-        let path_to_validate = path_to_validate.trim_start_matches('/').to_string();
-        resolve_and_validate_path(&current_dir, &path_to_validate)
+        let path = host_path(SandboxMode::Docker, &current_dir, path);
+        resolve_and_validate_path(&current_dir, &path)
     }
 }
 
@@ -400,13 +379,8 @@ impl WasmSandbox {
 
     fn translate_path(&self, path: &str) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.jail_dir)?;
-        let path_str = path.replace('\\', "/");
-        let path_to_validate = if path_str.starts_with('/') {
-            path_str.trim_start_matches('/').to_string()
-        } else {
-            path.to_string()
-        };
-        resolve_and_validate_path(&self.jail_dir, &path_to_validate)
+        let path = host_path(SandboxMode::Wasm, &self.jail_dir, path);
+        resolve_and_validate_path(&self.jail_dir, &path)
     }
 }
 
@@ -625,13 +599,19 @@ impl SharedSandbox {
 
     /// Finish a fork: apply its changes here, or set them aside if its agent failed.
     pub async fn merge(&self, fork: &SharedSandbox, success: bool) -> Result<MergeReport> {
-        let report = fork.finish_worktree(success).await;
+        let mut report = fork.finish_worktree(success).await;
         self.lock_forks()
             .retain(|f| !Arc::ptr_eq(&f.worktree, &fork.worktree));
+        if let Ok(report) = &mut report
+            && let Some(worktree) = &mut *self.worktree.lock().await
+        {
+            worktree.adopt_ignored(std::mem::take(&mut report.ignored));
+        }
         report
     }
 
     pub fn set_mode(&self, mode: SandboxMode) {
+        super::policy::set_sandbox_mode(mode);
         if let Ok(mut w) = self.mode.write() {
             *w = mode;
         }
@@ -720,11 +700,24 @@ impl SharedSandbox {
         // Subagents that were still working when the turn was cancelled.
         let forks = std::mem::take(&mut *self.lock_forks());
         let mut messages = Vec::new();
+        let mut failed = false;
+        // A problem with one copy must not make the work in the others go unnoticed.
+        let mut note = |result: Result<MergeReport>| match result {
+            Ok(report) => messages.extend(report.message()),
+            Err(e) => {
+                failed = true;
+                messages.push(format!("{e:#}"));
+            }
+        };
         for fork in forks {
-            messages.extend(fork.finish_worktree(false).await?.message());
+            note(fork.finish_worktree(false).await);
         }
-        messages.extend(self.finish_worktree(success).await?.message());
-        Ok((!messages.is_empty()).then(|| messages.join("\n")))
+        note(self.finish_worktree(success).await);
+        let messages = messages.join("\n");
+        if failed {
+            anyhow::bail!(messages);
+        }
+        Ok((!messages.is_empty()).then_some(messages))
     }
 
     fn in_worktree(&self, path: PathBuf) -> LocalSandbox {
@@ -792,7 +785,14 @@ impl SandboxBackend for SharedSandbox {
 
     async fn write_file(&self, path: &str, content: &str) -> Result<()> {
         let backend = self.backend(true).await?;
-        backend.write_file(&self.map_path(path), content).await
+        let path = self.map_path(path);
+        if self.get_mode() == SandboxMode::Worktree
+            && let Some(worktree) = &mut *self.worktree.lock().await
+            && let Ok(target) = resolve_and_validate_path(&worktree.path(), &path)
+        {
+            worktree.remember_ignored(&target);
+        }
+        backend.write_file(&path, content).await
     }
 
     async fn list_dir(&self, path: &str, max_depth: usize) -> Result<String> {
@@ -801,9 +801,26 @@ impl SandboxBackend for SharedSandbox {
     }
 }
 
+/// What a path inside a sandbox with its own file system means in `workspace`. Permission rules use
+/// this too, so that they see the file that will really be opened.
+pub(super) fn host_path(mode: SandboxMode, workspace: &Path, path: &str) -> String {
+    let inside = path.replace('\\', "/");
+    let inside = match mode {
+        SandboxMode::Docker if Path::new(path).starts_with(workspace) => return path.to_string(),
+        SandboxMode::Docker => inside.strip_prefix("/workspace").unwrap_or(&inside),
+        SandboxMode::Wasm => &inside,
+        _ => return path.to_string(),
+    };
+    if inside.starts_with('/') || inside.is_empty() {
+        inside.trim_start_matches('/').to_string()
+    } else {
+        path.strip_prefix("/workspace").unwrap_or(path).to_string()
+    }
+}
+
 /// Windows writes canonical paths as `\\?\C:\...`, which `cmd.exe` cannot start in and which never
 /// compares equal to the usual form.
-fn plain(path: PathBuf) -> PathBuf {
+pub(super) fn plain(path: PathBuf) -> PathBuf {
     match path.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) if cfg!(windows) && !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path,
