@@ -1,109 +1,43 @@
 # Helix
 
-A high-performance, tool-calling AI agent command-line interface built in Rust.  
-Designed as a research-oriented tool-calling harness, Helix provides fine-grained control over agent execution loops, dynamic context window management, session tracing, and local codebase retrieval alignment.
-
+Helix is an open-source AI harness written in Rust. It connects a language model to your files and terminal, asks before it changes anything, and runs your project's tests on the result. It works with local models through Ollama and with any OpenAI-compatible API.
 
 > [!IMPORTANT]
-> **Research-Grade Prototype & Security Disclaimer**
-> Helix is an experimental, research-grade AI agent harness and library designed to evaluate memory alignment mechanisms, vector quantization algorithms, and sandboxed tool execution.
-> *   **Production Notice**: This project is **not** audited or intended for production environments. 
-> *   **Security Warning**: Running Helix with native local tool permissions allows the LLM to execute arbitrary code on your host machine. Always use the built-in **Docker** or **WebAssembly (Wasm)** sandbox backends to isolate execution environments.
----
+> Helix is experimental and has not had a security audit. By default, approved commands run directly on your machine. Use the Docker sandbox for code you do not trust, and read [docs/security.md](docs/security.md) first.
 
-## System Architecture
+## Features
 
-```mermaid
-graph TD
-    User[User Input / REPL] -->|Prompt / Command| REPL[cli::repl::RawModeREPL]
-    REPL -->|Run Turn| Engine[core::engine::Engine]
-    Engine -->|1. Retrieve Context| Memory[memory::HelixMemoryEngine]
-    Memory -->|Embed Query| Embed[fastembed::TextEmbedding]
-    Memory -->|quantized vector search| Turbovec[turbovec::IdMapIndex]
-    Memory -->|lexical keyword search| SQLite[SQLite FTS5]
-    Engine -->|2. Reasoning Loop| Model[model::ModelAdapter]
-    Model -->|Generate Completion| API[LLM Endpoint: OpenAI/Ollama]
-    Engine -->|3. Dispatch Tools| Tools[tools::ToolRegistry]
-    Tools -->|Local / WASM / Docker| Sandbox[tools::sandbox::SandboxBackend]
-    Engine -->|4. Update Weights| SONA[ruvector-sona]
-```
+- **Testing**: compiles or parses each file after an edit and runs the project's tests. It tells you when code was changed but not tested.
+- **Permissions**: shows each command or diff for approval. You can add allow and deny rules.
+- **Sandboxes**: runs commands locally, in a git worktree, in Docker or as WebAssembly.
+- **Swarm**: splits a large task among parallel agents and merges their work.
+- **Undo**: `/undo` restores the files changed by the last turn.
+- **Tools**: file editing, code search, shell, web pages, a small Python interpreter and MCP servers.
+- **Memory**: stores notes about a project on your machine and searches them. Turn it off with `--no-memory`.
+- **Evals**: 28 coding tasks for comparing models and settings. See [evals/](evals/README.md).
 
----
+### Limitations
 
-## Optimization & Adaptation Mechanisms
+- There is no desktop app or editor integration.
+- Outside Docker, commands can read all your files. In every mode except WebAssembly, they can use the network.
+- On macOS and Windows, commands can also write anywhere you can.
+- MCP servers must run as local programs.
+- Small local models often fail at long tasks.
 
-Helix implements a feedback loop to improve retrieval accuracy over time:
+## Installation
 
-### Query Vector Projection Alignment (SONA)
-*   **Availability**: Active in all environments.
-*   **Mechanism**: On turn completion, the engine computes a trajectory quality score based on step metrics, tool errors, and healer retries. When quality is high, the SONA engine updates weights in a lightweight Low-Rank Adaptation (LoRA) projection layer to align the user's initial query vector closer to the centroid embedding of successfully retrieved workspace documents.
-*   **Purpose**: Dynamically adjusts semantic memory query representations to prioritize relevant workspace files and context based on usage history.
-
----
-
-## Key Capabilities
-
-- **Quantized Semantic Memory Index**: Combines SQLite metadata with a 4-bit TurboQuant vector index (`turbovec`) and offline ONNX `BAAI/bge-small-en-v1.5` embeddings (`fastembed`). Baseline memory footprint is ~227 MiB RSS, scaling at ~3.2 MiB per 100k memories (see [docs/memory_architecture.md](docs/memory_architecture.md)).
-- **In-Memory Embedding Cache**: Eliminates redundant ONNX embedding passes across retrieval and query alignment, cutting turn startup latency by ~1.5s.
-- **OpenTelemetry & Fine-Tuning Tracing**: Native OpenTelemetry telemetry backed by Pydantic Logfire with call-site target filtering (>95% noise reduction) and complete trajectory metadata structured for fine-tuning small models (1B–8B) via SFT/DPO (see [docs/telemetry.md](docs/telemetry.md)).
-- **Query Projection Tuning**: Applies gradient adjustments to the LoRA retrieval weights, aligning semantic searches to context that previously led to successful turns.
-- **API & Local Model Agnostic**: Supports any OpenAI-compatible API provider (e.g., OpenAI, OpenRouter) and native Ollama endpoints. Swappable mid-session via `/use`.
-- **Schema-Guided Healer**: Detects malformed JSON tool calls, classifies errors (e.g., missing parameters or invalid tool names), and provides the target schema to the model to prompt automatic self-correction.
-- **Isolated & Secure Sandboxing**: Supports standard containers and sandboxed execution, with strict interactive confirmation prompts for local system tools.
-- **Markdown Tool Parsing**: Extracts and resolves tool invocations embedded in markdown code blocks as a fallback for models lacking native tool-calling outputs.
-- **Graceful Cancellation**: Uses `tokio::select!` to abort pending model requests and system tasks instantly on `Ctrl+C` without leaking background resources.
-- **Active Skill Registry**: Dynamically scans, loads, and injects custom instruction files (`.md` or `.txt` containing guidelines or coding standards) from your data directory into the system prompt context, displaying loaded skills in connection banners and `/status` diagnostics (see [docs/skills.md](docs/skills.md)).
-- **Terminal-Adaptive Box Layouts**: Automatically queries terminal widths to dynamically format, wrap, and pad chat logs cleanly without overflowing console boundaries.
-
----
-
-## Terminal UI Design
-
-Helix uses a two-tone boxed conversation layout:
-
-| Box | Color scheme | Label |
-|-----|-------------|-------|
-| User input | Cool blue/cyan (adaptive, `blue()` border and header) | `You` |
-| Agent response | Warm amber/gold (adaptive, `yellow()` border and header, markdown formatted) | `Helix` |
-
-Both boxes use rounded Unicode rounded corners (`╭ ╮ ╰ ╯`) and display an `[Elapsed: X.XXs]` timer on the closing border.
-
-**Post-response footnotes** (dimmed/adaptive, printed after the box closes):
-```
-  ◆ Memory: Found N relevant workspace memories (adapted via Micro-LoRA)
-  · loop 1/20
-  · [sona] quality 0.95
-```
-
-When tools are called mid-turn:
-```
-  ⦿ Tool: dispatching 1 → bash
-  ✓ 'bash' completed (219 bytes)
-```
-
-The `· loop N/20` label shows which agent tool-use iteration is active in the interactive REPL (default max: 20; headless `helix run` defaults to 30 and supports `--max-iterations 0` for unlimited steps).
-
-For full color token definitions and box math, see [docs/ux_design.md](docs/ux_design.md).
-
----
-
-## Quick Start & Installation
-
-Install Helix CLI on your local machine with a single setup command:
-
-### macOS & Linux:
+### macOS and Linux
 ```bash
 curl -fsSL https://raw.githubusercontent.com/poornachandra24/Helix/main/install.sh | sh
 ```
-*(Requires **GLIBC 2.35+**, i.e. Ubuntu 22.04+, Debian 12+. If your system has an older version of C libraries, run the **Docker** image instead).*
+Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12). On older systems, use the Docker image.
 
-### Windows (PowerShell):
+### Windows (PowerShell)
 ```powershell
 irm https://raw.githubusercontent.com/poornachandra24/Helix/main/install.ps1 | iex
 ```
 
-### Docker (Containerized):
-To run containerized without local installation:
+### Docker
 ```bash
 docker run -it --rm \
   --user "$(id -u):$(id -g)" \
@@ -112,130 +46,183 @@ docker run -it --rm \
   ghcr.io/poornachandra24/helix:latest
 ```
 
-*For alternative install methods (Cargo, manual build) and configuration steps, see the dedicated [Installation & Setup Guide](docs/installation.md).*
+See the [installation guide](docs/installation.md) for building from source and for configuration.
 
----
+## Usage
 
-## Local Development & Building
-
-If you are developing Helix locally:
-
-### Building
 ```bash
-cargo build --release
+helix                            # open the terminal interface
+helix "Fix the failing test"     # do one task, then exit
+helix config                     # choose a provider and model
 ```
 
-### Running
-```bash
-cargo run
-# With verbose logging
-cargo run -- -v
-cargo run -- -vv
-```
-
----
-
-## REPL Commands
+### Commands
 
 | Command | Description |
 |---------|-------------|
-| `/help` | Show the command guide |
-| `/status` | Show active model, context budget, SONA & optimization stats |
-| `/clear` | Reset current chat history and trigger session reflection |
-| `/forget` \| `/purge` | Delete the last user/assistant turn from history, session file, and memory |
-| `/config` | Reconfigure active provider / model |
-| `/providers` | List configured API providers |
-| `/use <name> [model]` | Hot-switch provider/model mid-session |
-| `/sessions` | List previous chat sessions |
-| `/resume <id>` | Load a past session into the active context |
-| `/memory [query]` | Search/manage semantic memory (`--clear` to wipe) |
-| `/thinking [level]` | Set or show reasoning effort (`low`, `medium`, `high`, `off`, or token budget) |
-| `/telemetry [on\|off\|status]` | Toggle or configure Logfire OpenTelemetry tracing and token management |
-| `/optimize` | Force SONA neural adaptation & parameter consolidation |
-| `/exit` \| `/quit` | Exit the REPL session |
+| `/help` | Show all commands |
+| `/status` | Show the model, token usage and sandbox |
+| `/use <name> [model]` | Switch provider or model |
+| `/providers` | List configured providers |
+| `/config` | Change the provider and model settings |
+| `/thinking [level]` | Set the reasoning effort (`low`, `medium`, `high`, `off` or a token budget) |
+| `/verify` | Run the project's tests |
+| `/undo` | Restore the files changed by the last turn (git repositories only) |
+| `/swarm <goal>` | Split a task among parallel agents |
+| `/permissions [clear]` | Show the rules, or withdraw temporary approvals |
+| `/auto [on\|off]` | Turn approval prompts off or on |
+| `/mcp` | Show MCP servers and their tools |
+| `/memory [query]` | Search memory (`--clear` deletes it) |
+| `/ontology [cmd]` | Show or edit stored facts (`add`, `link`, `pin`, `unpin`, `forget`, `clear`) |
+| `/sessions` | List saved chats |
+| `/resume <id>` | Open a saved chat |
+| `/clear` | Start a new chat |
+| `/forget` | Delete the last exchange |
+| `/telemetry [on\|off\|status]` | Turn tracing on or off |
+| `/exit` | Quit |
 
----
+### Keys
 
-## Headless & Multimodal Execution (`helix run`)
+- `Alt+Enter`, `Ctrl+J` or a trailing `\` starts a new line.
+- `@` completes file names, and `Tab` completes commands.
+- `Ctrl+C` stops the current turn. At an empty prompt, press it twice to quit.
+- On Linux and macOS you can type while Helix works: `Enter` sends the message, and `Esc` clears it or stops the turn.
 
-Run single tasks non-interactively in CI, scripts, or container benchmarks (e.g., Harbor / Terminal-Bench / DeepSWE):
+## Permissions
+
+Helix asks before it runs a command or changes a file. Press `y` to allow it once, `a` to allow it until you quit, or `n` to decline. Permanent rules go in `config.toml`. Deny rules always win.
+
+```toml
+[permissions]
+allow = ["bash:cargo test*", "write_file:src/*"]
+deny  = ["read_file:.env", "bash:git push*"]
+```
+
+On Linux 5.19 and newer, commands can only write to the workspace, temporary directories and package caches. To allow more:
+
+```toml
+[confine]
+writable = ["~/data"]   # or enabled = false
+```
+
+`/undo` also reverts edits you made yourself while the turn was running. Helix prints the command that shows the undone version.
+
+## Testing
+
+Helix detects the test command for Rust, Go, JavaScript, Python and Make projects. Tests run at the end of `helix run`, and failures go back to the model up to three times. In the terminal interface, use `/verify`, or set a command to run the tests after every turn that changes code:
+
+```toml
+[verify]
+command = "make check"
+after_edit = true     # check each file after an edit
+```
+
+The model can edit the tests too, so review those changes.
+
+## Swarm
+
+Use `/swarm <goal>` or `helix run --swarm "<goal>"` for a task with independent parts. You approve the plan once. Each agent that edits files works in its own copy of the git repository, and Helix merges the copies one by one. If edits overlap, your files stay as they are and Helix tells you where the copy is.
+
+```toml
+[swarm]
+max_parallel = 4      # default 4, or 2 for a local Ollama
+max_agents = 12       # agents per swarm
+max_steps = 40        # model calls per agent
+model = "small-model" # default: the active model
+```
+
+See [docs/architecture.md](docs/architecture.md) for how files ignored by git are handled.
+
+## Scripts and CI
 
 ```bash
-helix run "Fix the failing tests and verify" \
+helix run "Fix the failing tests" \
   --yes \
   --api-base "$OPENAI_BASE_URL" \
   --api-key "$OPENAI_API_KEY" \
-  --model "$MODEL" \
-  --max-iterations 0 \
-  --no-memory \
-  --no-reflection
+  --model "$MODEL"
 ```
+
+Without `--yes`, calls that need approval are refused. The exit code is 1 when the run fails.
 
 | Flag | Env Var Fallback | Description |
 |------|------------------|-------------|
-| `-y`, `--yes` | `HELIX_YES`, `NON_INTERACTIVE` | Auto-approve all tools and allow container-wide file access |
+| `-y`, `--yes` | `HELIX_YES`, `NON_INTERACTIVE` | Approve all tool calls (deny rules still apply; the sandbox is not widened) |
+| `--allow-outside-workspace` | `HELIX_ALLOW_OUTSIDE_WORKSPACE` | Let file tools and commands write outside the current directory in `local` and `worktree` mode, e.g. in a benchmark container |
+| `--trust-project-mcp` | `HELIX_TRUST_PROJECT_MCP` | Start the servers in the project's `mcp_config.json` without asking |
+| `--output-trajectory <PATH>` | — | Write the conversation, token usage, step count and verification result as JSON |
 | `--api-base <URL>` | `HELIX_API_BASE`, `OPENAI_BASE_URL` | Custom OpenAI-compatible Chat Completions endpoint |
 | `--api-key <KEY>` | `OPENAI_API_KEY`, `OPENROUTER_API_KEY` | API key for the model endpoint |
 | `-m`, `--model <ID>` | `HELIX_MODEL` | Model name to pass to the endpoint |
 | `--max-iterations <N>` | `HELIX_MAX_ITERATIONS` | Max tool-loop steps (default: `30`; `0` for unlimited) |
 | `--thinking <LEVEL>` | `REASONING_EFFORT`, `HELIX_THINKING_LEVEL` | Reasoning effort (`off`, `low`, `medium`, `high`, or token budget) |
-| `--context-window <N>` | `HELIX_CONTEXT_WINDOW` | Override auto-detected model context window (tokens) |
+| `--context-window <N>` | `HELIX_CONTEXT_WINDOW` | Context window in tokens |
 | `--response-headroom <N>` | `HELIX_RESPONSE_HEADROOM` | Tokens reserved from context for reply (clamped to ≤30% of window) |
 | `--image <PATH>` | — | Attach an image file (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) or URL (repeatable) |
-| `--no-memory` | `HELIX_NO_MEMORY` | Disable local ONNX semantic memory (zero offline downloads) |
-| `--no-reflection` | `HELIX_NO_REFLECTION` | Disable secondary self-reflection LLM calls |
+| `--swarm` | — | Split the task among parallel subagents |
+| `--no-verify` | — | Do not run the project's tests after code changes |
+| `--no-memory` | `HELIX_NO_MEMORY` | Turn off memory (nothing is downloaded) |
+| `--no-reflection` | `HELIX_NO_REFLECTION` | Turn off the extra model calls that review failed steps |
 
-**Multimodal Support**: Helix supports visual inspection of `.png`, `.jpg`, `.jpeg`, `.gif`, and `.webp` images via `--image <PATH>`, the `read_image` tool, and `read_file` on image paths.
+## MCP servers
 
----
+List servers in `mcp_config.json`, in the current directory or the config directory. Helix asks before it uses a file that comes with a project. See [docs/mcp_integration.md](docs/mcp_integration.md).
 
-## Model Context Protocol
+## Tracing
 
-Helix natively supports external tool servers conforming to MCP over `stdio` transport. Specify servers in `mcp_config.json` in the current directory or config directory, and Helix will spawn, initialize, and register their tool schemas on boot.
+Tracing is off by default. `/telemetry on` sends traces to [Pydantic Logfire](https://pydantic.dev/logfire), a hosted service. Traces contain your prompts, tool arguments and tool output, so leave it off for confidential work. See [docs/telemetry.md](docs/telemetry.md).
 
-See [docs/mcp_integration.md](docs/mcp_integration.md) for details.
+## Architecture
 
----
+```mermaid
+graph TD
+    You([You]) -->|request, command or message during a turn| CLI[Terminal or helix run]
+    CLI --> Engine[Engine: one turn at a time]
+    Memory[(Memory: SQLite + vectors)] -->|related notes| Engine
+    Engine -->|finished turns| Memory
+    Engine <-->|history and tools / answer or tool calls| Model[Your model: local or cloud]
+    Engine -->|tool call| Policy{Permissions: deny, allow, ask}
+    Policy --> Tools[Built-in and MCP tools]
+    Tools -->|commands and files| Sandbox[Sandbox: local, worktree, docker, wasm]
+    Tools -->|swarm| Agents[Parallel agents, each with its own engine and copy of the repository]
+    Engine -->|after edits and at the end| Verify{Compiler and tests pass?}
+    Verify -->|no: errors go back to the model| Engine
+    Verify -->|yes| Result([Answer, changed files, /undo])
+    Engine -.->|every step| Log[(Local log)]
+```
 
-## Enabling Telemetry & Tracing
+## Development
 
-Helix includes native OpenTelemetry tracing backed by [Pydantic Logfire](https://pydantic.dev/logfire) to record agent reasoning loops, tool dispatches, and training signals:
+```bash
+cargo build --release
+cargo test                          # needs no network or model
+python3 evals/run.py --model NAME   # coding tasks with a real model
+```
 
-*   **In the REPL**: Run `/telemetry on` to enable live tracing. If no write token is configured, Helix prompts you to enter it once and saves it automatically. Run `/telemetry status` to verify connectivity.
-*   **Via Setup Wizard**: Run `helix config` from your shell, choose **`Configure Logfire telemetry`**, and toggle it on.
-*   **Via Config File**: Set `enable_telemetry = true` and `logfire_token = "pylf_..."` in `~/.config/helix/config.toml`.
-*   **Headless / CI**: Pass `--trace` (e.g. `helix run "..." --yes --trace`) or export `LOGFIRE_TOKEN="pylf_..."`.
-
-For detailed architecture, noise reduction, and fine-tuning dataset extraction recipes, see [docs/telemetry.md](docs/telemetry.md).
-
----
+See [docs/contributing.md](docs/contributing.md).
 
 ## Documentation
 
 | Document | Contents |
 |----------|----------|
-| [docs/architecture.md](docs/architecture.md) | Core engine design, self-correction strategy, orchestration loop |
-| [docs/context_window_engineering.md](docs/context_window_engineering.md) | Context window as ground truth, tool injection vs registration, compaction algorithm |
-| [docs/memory_architecture.md](docs/memory_architecture.md) | Procedural/episodic/long-term knowledge framework, hybrid retrieval data flow |
-| [docs/mcp_integration.md](docs/mcp_integration.md) | MCP client subsystem, dynamic registration vs context injection, hot-reload |
-| [docs/installation.md](docs/installation.md) | Installation, setup wizard, Docker & config guide |
-| [docs/edge_deployment.md](docs/edge_deployment.md) | Local, Docker sandbox, and Wasm deployment modes |
-| [docs/ux_design.md](docs/ux_design.md) | Terminal UI system, color tokens, box math, telemetry format |
-| [docs/skills.md](docs/skills.md) | Custom instruction files scanning and prompt injection |
-| [docs/telemetry.md](docs/telemetry.md) | OpenTelemetry pipeline, Logfire export, noise filtering, and ML fine-tuning schema |
-| [docs/plugin_development.md](docs/plugin_development.md) | Writing custom Rust tools, MCP servers, and Markdown skills |
-| [docs/security.md](docs/security.md) | Security architecture, CI gates, vulnerability reporting |
-
----
+| [Installation](docs/installation.md) | Installers, setup and Docker |
+| [Security](docs/security.md) | What is protected, what is not, and how to report a vulnerability |
+| [Architecture](docs/architecture.md) | Engine, tools, testing, swarm and sandboxes |
+| [Context window](docs/context_window_engineering.md) | Token budgets and how long chats are shortened |
+| [Memory](docs/memory_architecture.md) | What is stored and how it is searched |
+| [MCP](docs/mcp_integration.md) | Connecting servers |
+| [Deployment](docs/edge_deployment.md) | Local, Docker and WebAssembly modes |
+| [Terminal interface](docs/ux_design.md) | Layout and colors |
+| [Skills](docs/skills.md) | Instruction files for the model |
+| [Tracing](docs/telemetry.md) | Recorded fields and queries |
+| [Plugins](docs/plugin_development.md) | Adding tools |
 
 ## Citation
 
-If you use Helix in your research, academic publications, or technical reports, please cite the project as follows:
-
 ```bibtex
-@software{helix_agent_2026,
+@software{helix_2026,
   author = {Poornachandra},
-  title = {Helix: A Self-Optimizing Autonomous AI Agent Harness and Library in Rust},
+  title = {Helix: An Open AI Harness in Rust},
   year = {2026},
   publisher = {GitHub},
   journal = {GitHub Repository},

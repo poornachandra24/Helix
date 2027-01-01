@@ -1,32 +1,47 @@
-# Model Context Protocol (MCP) Integration
+# MCP servers
 
-Helix supports dynamic tool registration through the **Model Context Protocol (MCP)**. This allows the engine to load external tools (e.g., databases, browser controllers, search engines) at runtime without compiling new Rust code.
+Helix can use tools from [Model Context Protocol](https://modelcontextprotocol.io) servers that run as local programs.
 
----
+## Configuration
 
-## Architecture & Data Flow
+Helix reads `mcp_config.json` from the current directory. If there is none, it uses the one in the configuration directory (`~/.config/helix/` on Linux, `~/Library/Preferences/com.helix.helix/` on macOS).
 
-```mermaid
-graph TD
-    User[User REPL / CLI] --> HelixEngine[Helix Engine]
-    
-    subgraph Tooling Layer
-        HelixEngine --> ToolRegistry[Tool Registry]
-        ToolRegistry --> Native[Native Rust Tools: bash, read_file]
-        ToolRegistry --> MCPClient[MCP Client: rmcp]
-    end
-    
-    subgraph External MCP Servers
-        MCPClient -->|Spawn subprocess| Postgres[Postgres MCP Server]
-        MCPClient -->|Spawn subprocess| Puppeteer[Puppeteer Browser MCP]
-    end
+```json
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost:5432/helix_db"],
+      "requiresConfirmation": true,
+      "timeoutSecs": 60
+    },
+    "puppeteer": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-puppeteer"]
+    }
+  }
+}
 ```
 
----
+| Field | Description |
+|---|---|
+| `command` | Program to run |
+| `args` | Its arguments (optional) |
+| `env` | Extra environment variables (optional) |
+| `requiresConfirmation` | Whether the tools of this server need approval (optional). By default all do, except those the server marks as read-only. |
+| `timeoutSecs` | Time limit in seconds (optional). The default is 30 for connecting and 60 for a tool call. |
 
-## Execution Flow
+After each turn Helix checks whether the file changed. If it did, all servers are restarted with the new configuration.
 
-When Helix starts up, it reads `mcp_config.json`. The handshake, tools discovery, and execution follow this sequence:
+`/mcp` shows the servers, their tools and any errors.
+
+## Trust
+
+A project's `mcp_config.json` starts programs chosen by the author of the repository. Helix shows the commands and environment variables and asks before it uses the file. It asks again when the file changes. Until you approve it, the global configuration is used.
+
+In scripts, pass `--trust-project-mcp` or set `HELIX_TRUST_PROJECT_MCP=1`. `--yes` is not enough.
+
+## How it works
 
 ```mermaid
 sequenceDiagram
@@ -51,66 +66,15 @@ sequenceDiagram
     SDK-->>Helix: Returns stringified results
 ```
 
----
+- The descriptions of all connected tools are sent with every model call and use tokens. Connect only the servers you need.
+- MCP tools cannot replace built-in tools such as `bash`.
+- If two servers have a tool with the same name, the second one is called `<server>__<tool>`.
+- Long results are shortened for the model. The full text is saved and can be read back.
 
-## Dynamic Registration vs. Context Window Injection
+## Current limits
 
-Understanding how tools flow from an external MCP server into the LLM context window is critical for managing performance and token budgets:
-
-1.  **Handshake & Discovery (Dynamic Registration)**:
-    -   On startup or configuration hot-reload, Helix reads `mcp_config.json`, spawns the listed server processes (via `stdio` piping), and performs the initialization handshake.
-    -   Helix sends a `tools/list` request to each server.
-    -   The server returns the JSON Schema definitions for all available tools.
-    -   Helix wraps these definitions in a dynamic Rust `dyn Tool` interface and stores them in the memory-bound `ToolRegistry`. At this stage, the tools are **registered** but do not consume any model context space.
-2.  **Context Window Injection**:
-    -   When a prompt turn starts, Helix dynamically fetches the allowed tools from the `ToolRegistry`.
-    -   Helix serializes the parameters and descriptions of these tools into the standard JSON schemas expected by the LLM (under the `tools` payload argument).
-    -   Once injected, these schemas occupy actual slots inside the active **LLM Context Window**.
-3.  **The Critical Distinction**:
-    -   **Registered Tools**: Sit passively in memory and run as local subprocesses. They have a zero-token footprint on the LLM.
-    -   **Context-Injected Tools**: Actively consumed by the LLM during inference. They directly exhaust the model's token limit. Therefore, optimizing tool descriptions and schema sizing is a critical task in Context Window Engineering.
-
----
-
-## Configuration
-
-Helix looks for an `mcp_config.json` configuration file in the following order of precedence:
-1.  **Current Directory**: `./mcp_config.json`
-2.  **Global Config Directory**: `<config_dir>/harness-cli/mcp_config.json`
-
-### Example `mcp_config.json`
-
-```json
-{
-  "mcpServers": {
-    "postgres": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost:5432/helix_db"],
-      "requiresConfirmation": true
-    },
-    "puppeteer": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"]
-    }
-  }
-}
-```
-
-### Configuration Fields
-*   `command`: The executable to run (e.g., `npx`, `python3`, `node`).
-*   `args`: Array of command-line arguments.
-*   `env`: Optional map of environment variables to pass to the process.
-*   `requiresConfirmation`: Optional boolean. If set to `true`, Helix will prompt the operator for confirmation before dispatching any tool from this server.
-
----
-
-## Dynamic Configuration Hot-Reloading
-
-To prevent developers from having to restart active sessions when adding new capabilities, Helix supports zero-downtime hot-reloading for MCP configurations:
-
-1.  **File Integrity Monitor**: The core engine starts an asynchronous file watcher monitoring `mcp_config.json` (and user-defined skill directories).
-2.  **State Synchronizer**: When write updates are detected, Helix parses the new JSON config structure:
-    - **Added Servers**: Instantly initializes and handshakes with the new child processes.
-    - **Modified/Removed Servers**: Sends a termination signal (`SIGTERM` / `kill`) to obsolete processes, cleans up internal registry references, and boots replacement instances.
-    - **Registry Re-indexing**: Refreshes tool routing structures in real-time, making new tools immediately visible to the LLM system prompt on the next prompt turn.
-
+- Remote HTTP servers are not supported.
+- Agents in a swarm cannot use MCP tools.
+- The project and global configurations are not combined.
+- Servers start one after another, and a server that crashes is not restarted.
+- Resources and prompts are not supported. Images are replaced by a placeholder.

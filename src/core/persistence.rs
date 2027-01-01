@@ -19,32 +19,50 @@ pub struct Session {
 impl Session {
     pub fn new(session_id: Option<&str>) -> Result<Self> {
         let state_dir = crate::config::get_state_dir()?.join("sessions");
-        fs::create_dir_all(&state_dir)?;
+        crate::config::create_private_dir(&state_dir)?;
 
-        let id = session_id
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| Local::now().format("%Y%m%d_%H%M%S").to_string());
+        let id = session_id.map(|s| s.to_string()).unwrap_or_else(|| {
+            // The process id keeps sessions started in the same second apart.
+            let time = Local::now().format("%Y%m%d_%H%M%S");
+            format!("{time}_{}", std::process::id())
+        });
 
         let path = state_dir.join(format!("{}.jsonl", id));
+        Ok(Self { id, path })
+    }
+
+    /// Log of a subagent, kept apart from the sessions a user can resume.
+    pub fn for_agent(name: &str) -> Result<Self> {
+        let dir = crate::config::get_state_dir()?.join("sessions/agents");
+        crate::config::create_private_dir(&dir)?;
+        let time = Local::now().format("%Y%m%d_%H%M%S_%3f");
+        let id = format!("{time}_{}_{name}", std::process::id());
+        let path = dir.join(format!("{id}.jsonl"));
         Ok(Self { id, path })
     }
 
     /// Append an event to the session log, stamping it with the current time.
     pub fn append(&self, mut event: Value) -> Result<()> {
         event["ts"] = serde_json::json!(Local::now().to_rfc3339());
+        if event["event"] == "user_input"
+            && let Ok(dir) = std::env::current_dir()
+        {
+            event["dir"] = serde_json::json!(dir);
+        }
         redact_value(&mut event);
         let line = serde_json::to_string(&event)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
+        crate::config::restrict(&self.path, 0o600);
         writeln!(file, "{}", line)?;
         Ok(())
     }
 
     /// Reconstruct a conversation message history from a session file.
-    /// Only `user_input` and `end_turn` events are converted to messages;
-    /// tool events are summarised so context is manageable on resume.
+    /// Tool calls and results are restored too. Logs written before 0.7 only contain tool names,
+    /// so for those the conversation text alone is restored.
     pub fn load_messages(path: &Path) -> Result<Vec<Value>> {
         let file = fs::File::open(path)?;
         let reader = BufReader::new(file);
@@ -62,7 +80,17 @@ impl Session {
             match event["event"].as_str() {
                 Some("user_input") => {
                     if let Some(content) = event["content"].as_str() {
-                        messages.push(serde_json::json!({ "role": "user", "content": content }));
+                        messages.push(serde_json::json!({
+                            "role": "user", "content": content, "_input": content
+                        }));
+                    }
+                }
+                // Sent by the user during a turn.
+                Some("user_note") => {
+                    if let Some(content) = event["content"].as_str() {
+                        messages.push(serde_json::json!({
+                            "role": "user", "content": content, "_note": true
+                        }));
                     }
                 }
                 Some("end_turn") => {
@@ -71,10 +99,23 @@ impl Session {
                             .push(serde_json::json!({ "role": "assistant", "content": content }));
                     }
                 }
+                Some("tool_calls") if event["message"].is_object() => {
+                    messages.push(event["message"].clone());
+                }
+                Some("tool_result") => {
+                    if let Some(id) = event["tool_call_id"].as_str() {
+                        messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": event["result"].as_str().unwrap_or("")
+                        }));
+                    }
+                }
                 _ => {}
             }
         }
 
+        super::context::close_dangling_calls(&mut messages);
         Ok(messages)
     }
 
@@ -100,7 +141,7 @@ impl Session {
             if !kept_lines.is_empty() {
                 new_content.push('\n');
             }
-            fs::write(&self.path, new_content)?;
+            crate::config::write_private(&self.path, new_content.as_bytes())?;
             Ok(true)
         } else {
             Ok(false)
@@ -154,6 +195,22 @@ pub fn list_sessions() -> Result<Vec<SessionMeta>> {
     Ok(sessions)
 }
 
+/// The most recent session whose last request was made in `dir`.
+pub fn last_session_in(dir: &Path) -> Result<Option<SessionMeta>> {
+    let last_dir = |meta: &SessionMeta| {
+        let log = fs::read_to_string(&meta.path).ok()?;
+        let event = log
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == "user_input")?;
+        event["dir"].as_str().map(PathBuf::from)
+    };
+    Ok(list_sessions()?
+        .into_iter()
+        .find(|meta| last_dir(meta).as_deref() == Some(dir)))
+}
+
 fn redact_value(value: &mut Value) {
     match value {
         Value::String(s) => {
@@ -171,7 +228,6 @@ fn redact_value(value: &mut Value) {
                     || lower_k.contains("secret")
                     || lower_k.contains("password");
                 if is_secret {
-                    let _ = ();
                     if let Value::String(s) = v {
                         let is_empty = s.is_empty();
                         if !is_empty {
@@ -187,41 +243,45 @@ fn redact_value(value: &mut Value) {
     }
 }
 
+/// Replace anything that looks like a credential, leaving all other text (including its
+/// whitespace) untouched.
 pub fn redact_secrets(text: &str) -> String {
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        let mut words = Vec::new();
-        for word in line.split_whitespace() {
-            let clean_word = word.trim_matches(|c| {
-                c == '"' || c == '\'' || c == ',' || c == ';' || c == '{' || c == '}'
-            });
-            if is_sensitive_key(clean_word) {
-                words.push(word.replace(clean_word, "[REDACTED_API_KEY]"));
-            } else {
-                words.push(word.to_string());
-            }
-        }
-        lines.push(words.join(" "));
-    }
-    lines.join("\n")
-}
+    use regex::Regex;
+    use std::sync::LazyLock;
 
-fn is_sensitive_key(word: &str) -> bool {
-    if word.len() >= 20 {
-        if word.starts_with("sk-proj-") || word.starts_with("sk-ant-") || word.starts_with("AIzaSy")
-        {
-            return true;
-        }
-        if word.starts_with("sk-")
-            && word
-                .chars()
-                .skip(3)
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        {
-            return true;
-        }
-    }
-    false
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)
+            \b(?:
+                sk-[A-Za-z0-9_-]{17,}
+              | AIzaSy[A-Za-z0-9_-]{14,}
+              | gh[pousr]_[A-Za-z0-9]{20,} | github_pat_[A-Za-z0-9_]{20,}
+              | glpat-[A-Za-z0-9_-]{16,}
+              | xox[abeoprs]-[A-Za-z0-9-]{10,}
+              | (?:AKIA|ASIA)[A-Z0-9]{16}
+              | hf_[A-Za-z0-9]{20,} | npm_[A-Za-z0-9]{30,}
+              | eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
+            )",
+        )
+        .expect("valid pattern")
+    });
+    static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
+            .expect("valid pattern")
+    });
+    // Shell and .env style assignments, e.g. `DB_PASSWORD=hunter22`.
+    static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|ACCESS_KEY)[A-Z0-9_]*=["']?)([^\s"'$]{6,})"#,
+        )
+        .expect("valid pattern")
+    });
+
+    let text = PRIVATE_KEY.replace_all(text, "[REDACTED_PRIVATE_KEY]");
+    let text = TOKENS.replace_all(&text, "[REDACTED_API_KEY]");
+    ASSIGNMENT
+        .replace_all(&text, "${1}[REDACTED_CREDENTIALS]")
+        .into_owned()
 }
 
 #[cfg(test)]
@@ -253,5 +313,55 @@ mod tests {
         assert_eq!(val["api_key"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["password"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["nested"]["secret_token"], "[REDACTED_CREDENTIALS]");
+    }
+
+    #[test]
+    fn test_redaction_keeps_code_intact() {
+        let code = "fn f() {\n    let token = next_token();\n\n\tpassword: String,\n}\n";
+        assert_eq!(redact_secrets(code), code);
+        assert_eq!(
+            redact_secrets("export DB_PASSWORD='hunter2222' # note"),
+            "export DB_PASSWORD='[REDACTED_CREDENTIALS]' # note"
+        );
+        for secret in [
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+        ] {
+            let out = redact_secrets(&format!("a {secret} b"));
+            assert!(!out.contains(secret) && out.starts_with("a [") && out.ends_with("] b"));
+        }
+    }
+
+    #[test]
+    fn test_resume_restores_tool_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session {
+            id: "t".into(),
+            path: dir.path().join("t.jsonl"),
+        };
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [{"id": "c1"}, {"id": "c2"}]});
+        for event in [
+            json!({"event": "user_input", "content": "go"}),
+            json!({"event": "tool_calls", "tools": ["bash"], "message": call}),
+            json!({"event": "tool_result", "tool": "bash", "tool_call_id": "c1", "result": "  indented\n"}),
+            json!({"event": "tool_result", "tool": "old_format", "result": "x"}),
+            json!({"event": "end_turn", "content": "done"}),
+        ] {
+            session.append(event).unwrap();
+        }
+        let messages = Session::load_messages(&session.path).unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant"]);
+        assert_eq!(messages[2]["content"], "  indented\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&session.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

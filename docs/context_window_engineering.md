@@ -1,71 +1,62 @@
-# Context Window Engineering & Management
+# Context window
 
-In Helix, the **Context Window is the ultimate ground truth**. Regardless of the complexity of vector databases, lexical search indices, local file systems, or external MCP servers, the intelligence and accuracy of the model are entirely dictated by the exact contents of the LLM context window at the moment of the API call. 
+This page describes what Helix sends to the model and what it does when the context window is full.
 
-Harnessing this requires rigorous context engineering: optimizing token budgets, dynamically registering tools, and compacting conversation histories to maximize reasoning quality while preventing budget overflow.
-
----
-
-## 1. Tool Registration vs. Context Window Presence
-
-A key distinction in Helix's architecture is the difference between tool registration and its active presence in the context window:
-
-*   **Tool Registration**: When Helix starts or hot-reloads `mcp_config.json`, the native tools and external MCP tools are discovered, parsed, and loaded into the memory-bound `ToolRegistry`. At this stage, the tools are *registered* but do not yet consume any LLM token budget. They are passively available for execution.
-*   **Context Window Presence**: During a reasoning step, Helix serializes the active tools from the registry into JSON Schema definitions (OpenAI tool call format) and injects them into the `tools` array of the Chat Completion request. Once serialized, they are *within the context window*. Because every tool schema consumes valuable token budget, Helix only injects tools that are registered and allowed, preventing unnecessary context bloat.
-
----
-
-## 2. Context Window Allocation
-
-The context window is segmented into distinct allocations to balance instructions, schemas, history, and generation headroom:
+## What is sent
 
 ```
-+-----------------------------------------------------------+
-| System Prompt (Grounding & Core Instructions)             |
-+-----------------------------------------------------------+
-| Active Tool Schemas (Serialized JSON from ToolRegistry)   |
-+-----------------------------------------------------------+
-| Compaction Summary (Consolidated history of older turns)   |
-+-----------------------------------------------------------+
-| Sliding Window History (Latest chat turns verbatim)       |
-+-----------------------------------------------------------+
-| Dynamic Scratchpad (Grounding plan from scratchpad file)  |
-+-----------------------------------------------------------+
-| Response Headroom (Reserved output token budget)          |
-+-----------------------------------------------------------+
++--------------------------------------------+
+| System prompt                              |
++--------------------------------------------+
+| Tool descriptions                          |
++--------------------------------------------+
+| First user message                         |
++--------------------------------------------+
+| Summary of removed messages, if any        |
++--------------------------------------------+
+| Recent messages                            |
++--------------------------------------------+
+| Loaded skills                              |
++--------------------------------------------+
+| Space reserved for the reply               |
++--------------------------------------------+
 ```
 
----
+The system prompt and tool descriptions stay the same between calls, so providers can cache them. The time, notes from memory and project facts are added to the user message in a `<helix-context>` block.
 
-## 3. Dynamic Context Compaction & Management
+Every tool description uses tokens, including those of MCP servers. Connect only the servers you need.
 
-To prevent payload overflows (`400 Bad Request`) while preserving critical long-term context, `src/core/context.rs` executes a continuous context compaction cycle:
+## Window size
+
+Helix gets the window size from, in this order: `--context-window` or `context_window_override`, its list of known models, the model name, the provider, and OpenRouter's model list.
+
+Ollama reserves memory for the whole window, so Helix requests at most 16,384 tokens from a local Ollama unless you set a size yourself.
+
+## Space for the reply
+
+Helix reserves between 512 and 16,384 tokens for the reply, depending on the window and the reasoning level, and never more than 30% of the window. Set `response_headroom` to choose the number.
+
+## When the window is full
+
+Helix checks the size before every model call (`src/core/context.rs`):
 
 ```mermaid
 graph TD
-    A[New Turn Input] --> B[Estimate total tokens: TikToken-RS]
-    B --> C{Total + Headroom > Max Limit?}
-    C -- No --> D[Send Request to LLM]
-    C -- Yes --> E[Retain System Prompt & Latest N Turns]
-    E --> F[Send oldest active turns to LLM for summarization]
-    F --> G[Generate single Markdown summary block]
-    G --> H[Replace oldest turns with summary block]
-    H --> I[Re-estimate tokens & verify budget]
+    A[Before each model call] --> B[Estimate total tokens]
+    B --> C{Fits the budget?}
+    C -- Yes --> D[Send request]
+    C -- No --> E[Shorten large tool outputs in older messages]
+    E --> F{Fits now?}
+    F -- Yes --> D
+    F -- No --> G[Drop the oldest messages after the first one]
+    G --> H[Ask the model to summarize them]
+    H --> I[Insert the summary as a note]
     I --> D
 ```
 
-### 3.1 Token Estimation
-Helix uses `tiktoken-rs` to count the exact token consumption of:
-1.  The base system prompt.
-2.  All serialized tool schemas.
-3.  The active conversation history (system messages, user inputs, assistant outputs, tool results).
+1. **Shorten.** Tool outputs over 600 characters keep only their start and end, except in the last four messages.
+2. **Remove.** If that is not enough, the oldest messages after the first one are removed until the rest fits in 80% of the budget. Tool calls stay together with their results.
+3. **Summarize.** The model summarizes the removed messages. If that fails, Helix inserts a list of the requests, tool calls and shortened outputs. If the current request was removed, it is quoted.
+4. **Last resort.** If the newest tool outputs are still too large, they are shortened.
 
-### 3.2 Response Headroom
-To ensure the LLM has sufficient output generation slots to complete its chain-of-thought planning and tool calls, Helix reserves a dedicated block of tokens (typically 4,096 tokens) as **Response Headroom**. The active context window size is calculated as:
-$$\text{Active Context Window} = \text{Max Model Tokens} - \text{Response Headroom}$$
-
-### 3.3 The Compaction Algorithm
-When the total calculated tokens exceed the active context window limit:
-1.  **Retention Pinning**: Helix pins the core system prompt, active tool schemas, and the latest turns (e.g., the last 3-4 turns) to keep the immediate conversational context intact.
-2.  **Summarization Consolidation**: The older conversational turns are sent to a fast summary prompt. The LLM condenses their goals, outcomes, and code results into a single Markdown-formatted summary.
-3.  **Substitution**: The original verbose messages are removed from the history stack and replaced with a single assistant message containing the summary. This frees up significant token space while preserving the high-level history for downstream tasks.
+Tokens are counted with OpenAI's `cl100k` tokenizer, so counts for other models are approximate.

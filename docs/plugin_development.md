@@ -1,14 +1,15 @@
-# Helix Plugin & Extension Development Guide
+# Adding tools
 
-This guide details how to extend the Helix agent's capabilities by writing custom Rust Tools, connecting external Model Context Protocol (MCP) servers, or adding new Markdown Skills.
+There are three ways to extend Helix:
 
----
+- **MCP server**: a separate program in any language. See [MCP servers](mcp_integration.md).
+- **Skill**: a text file with instructions. See [Skills](skills.md).
+- **Rust tool**: part of Helix itself, described here.
 
-## 1. Writing Custom Rust Tools
+## Writing a tool in Rust
 
-Every native tool in Helix implements the `Tool` trait defined in `src/tools/mod.rs`.
+Tools implement the `Tool` trait in `src/tools/mod.rs`. Its main methods are:
 
-### The `Tool` Trait Definition
 ```rust
 use anyhow::Result;
 use async_trait::async_trait;
@@ -24,12 +25,13 @@ pub trait Tool: Send + Sync {
 }
 ```
 
-### Implementing a Custom Tool
-Below is an example of creating a custom calculator tool:
+For example:
 
 ```rust
 use crate::tools::Tool;
-use serde_json::json;
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{Value, json};
 
 pub struct AddTool;
 
@@ -52,7 +54,7 @@ impl Tool for AddTool {
         })
     }
 
-    // Set to true if this action is potentially destructive and needs confirmation
+    // Return true if the tool changes something.
     fn requires_confirmation(&self) -> bool { false }
 
     async fn call(&self, args: Value) -> Result<String> {
@@ -65,68 +67,8 @@ impl Tool for AddTool {
 }
 ```
 
-### Registering the Tool
-Instantiate your tool and add it to the `ToolRegistry` within `src/cli/helpers.rs`'s `build_tool_registry` function:
+Register it in `build_tool_registry` in `src/cli/helpers.rs`:
+
 ```rust
-let mut registry = ToolRegistry::new();
 registry.register(AddTool);
 ```
-
----
-
-## 2. Model Context Protocol (MCP) Integration
-
-External tools running in separate processes (Node, Python, Go, etc.) can be attached to Helix using the Model Context Protocol.
-
-### 2.1 Configuration
-Add the external server specifications to your `mcp_config.json` (located in the current working directory or under `~/.config/helix/mcp_config.json`):
-
-```json
-{
-  "mcpServers": {
-    "sqlite": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite", "--db", "/home/user/my_db.db"]
-    },
-    "memory": {
-      "command": "node",
-      "args": ["/path/to/mcp-server/index.js"]
-    }
-  }
-}
-```
-
-### 2.2 Execution Flow
-1. At REPL startup, Helix parses `mcp_config.json`.
-2. For each server configured, it spawns a background child process (`tokio::process::Child`).
-3. Communicates via stdin/stdout JSON-RPC protocol.
-4. Automatically reads the tools list exposed by the server and wraps them as native Helix tools.
-
----
-
-## 3. Creating Markdown Skills
-
-Skills are modular, natural-language behavioral guidelines stored in the `skills/` subdirectory within your platform's data folder (e.g., `~/.local/share/helix/skills/` on Linux, `~/Library/Application Support/com.helix.helix/skills/` on macOS, or `%USERPROFILE%\AppData\Roaming\helix\helix\data\skills\` on Windows). They allow you to inject expert behaviors dynamically without writing Rust code.
-
-### 3.1 Skill Structure
-Create a markdown file with YAML frontmatter at the top:
-
-```markdown
----
-name: rust-audit-expert
-description: Guidelines for auditing Rust source code for memory safety and panics
-created_at: 2026-06-04T00:00:00Z
----
-
-# Rust Security & Safety Audit Guidelines
-
-When auditing Rust code, check for the following anti-patterns:
-1. Unnecessary usage of `.unwrap()` or `.expect()` where error propagation could be used.
-2. Insecure index access `slice[i]` instead of `.get(i)`.
-3. Unsafe blocks violating pointer alignment.
-```
-
-### 3.2 Dynamic Ingest
-* Helix's `SkillRegistry` automatically scans the skills directory on startup.
-* All `.txt` and `.md` files found in the skills directory are compiled.
-* The combined skills block is automatically appended into the system prompt context for the session.

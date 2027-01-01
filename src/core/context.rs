@@ -176,6 +176,132 @@ impl Default for ContextBudget {
 // Context Manager
 // ──────────────────────────────────────────────
 
+/// Result of [`ContextManager::compact`].
+pub struct Compaction {
+    pub messages: Vec<Value>,
+    pub changed: bool,
+    /// Messages that were dropped, for summarising. When this is not empty, `messages[NOTE_INDEX]`
+    /// is a note standing in for them.
+    pub omitted: Vec<Value>,
+}
+
+/// Text the user typed for this message, or `None` if Helix or a tool produced it.
+pub fn user_input(message: &Value) -> Option<&str> {
+    if message["role"] != "user" || message.get("_note").is_some() {
+        return None;
+    }
+    message["_input"].as_str().or(message["content"].as_str())
+}
+
+/// Text of a message, ignoring images.
+fn text_of(message: &Value) -> String {
+    match &message["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Keep the first `head` and last `tail` characters of a tool output.
+fn shorten(text: &str, head: usize, tail: usize) -> Option<String> {
+    let total = text.chars().count();
+    if total <= head + tail + 100 {
+        return None;
+    }
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(total - tail).collect();
+    Some(format!(
+        "{}\n\n... [helix: {} chars truncated to conserve context window] ...\n\n{}",
+        start.trim_end(),
+        total - head - tail,
+        end.trim_start()
+    ))
+}
+
+/// Answer any tool call left without a result, e.g. because the turn was cancelled. Providers
+/// reject a conversation in which a call has no answer.
+pub fn close_dangling_calls(messages: &mut Vec<Value>) {
+    let mut i = 0;
+    while i < messages.len() {
+        let ids: Vec<String> = messages[i]["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["id"].as_str().map(String::from))
+            .collect();
+        i += 1;
+        if ids.is_empty() {
+            continue;
+        }
+        let first = i;
+        while i < messages.len() && messages[i]["role"] == "tool" {
+            i += 1;
+        }
+        let missing: Vec<String> = ids
+            .into_iter()
+            .filter(|id| {
+                !messages[first..i]
+                    .iter()
+                    .any(|m| m["tool_call_id"] == id.as_str())
+            })
+            .collect();
+        for id in missing {
+            messages.insert(
+                i,
+                json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "[No result: the turn was interrupted. The call may have partly run.]"
+                }),
+            );
+            i += 1;
+        }
+    }
+}
+
+/// Condensed transcript of at most about `max_chars`, giving priority to the newest messages.
+pub fn transcript(messages: &[Value], per_message: usize, max_chars: usize) -> String {
+    let mut lines = Vec::new();
+    let mut used = 0;
+    for message in messages.iter().rev() {
+        let mut parts = Vec::new();
+        let text = user_input(message)
+            .map(str::to_string)
+            .unwrap_or_else(|| text_of(message));
+        if !text.trim().is_empty() {
+            parts.push(shorten(&text, per_message * 2 / 3, per_message / 3).unwrap_or(text));
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let args = call["function"]["arguments"].to_string();
+            parts.push(format!(
+                "-> {}({})",
+                call["function"]["name"].as_str().unwrap_or("?"),
+                args.chars().take(per_message / 2).collect::<String>()
+            ));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let line = format!(
+            "{}: {}",
+            message["role"].as_str().unwrap_or("?"),
+            parts.join("\n")
+        );
+        used += line.len();
+        if used > max_chars && !lines.is_empty() {
+            lines.push("[earlier steps left out]".to_string());
+            break;
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
 pub struct ContextManager {
     pub budget: ContextBudget,
     /// Number of leading messages to permanently pin (the user's original goal).
@@ -183,6 +309,9 @@ pub struct ContextManager {
 }
 
 impl ContextManager {
+    /// Where the compaction note is placed: right after the pinned first message.
+    pub const NOTE_INDEX: usize = 1;
+
     pub fn new(budget: ContextBudget) -> Self {
         Self {
             budget,
@@ -218,36 +347,11 @@ impl ContextManager {
 
             if let Some(content_val) = msg.get_mut("content")
                 && let Some(text) = content_val.as_str()
+                && text.len() > 600
+                && let Some(pruned) = shorten(text, 250, 150)
             {
-                const TRUNCATE_THRESHOLD: usize = 600;
-                const HEAD_CHARS: usize = 250;
-                const TAIL_CHARS: usize = 150;
-
-                if text.len() > TRUNCATE_THRESHOLD {
-                    let original_len = text.len();
-                    let head_end = text
-                        .char_indices()
-                        .nth(HEAD_CHARS)
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(text.len());
-                    let head = &text[..head_end];
-                    let tail_start = text
-                        .char_indices()
-                        .rev()
-                        .nth(TAIL_CHARS)
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(0);
-                    let tail = &text[tail_start..];
-
-                    let pruned_text = format!(
-                        "{}\n\n... [helix: {} chars truncated to conserve context window] ...\n\n{}",
-                        head.trim_end(),
-                        original_len - (head.len() + tail.len()),
-                        tail.trim_start()
-                    );
-                    chars_saved += original_len.saturating_sub(pruned_text.len());
-                    *content_val = json!(pruned_text);
-                }
+                chars_saved += text.len().saturating_sub(pruned.len());
+                *content_val = json!(pruned);
             }
         }
 
@@ -350,106 +454,145 @@ impl ContextManager {
         }
     }
 
-    /// Compact the message list if total tokens exceed the available budget.
-    /// Stage 1: Prunes oversized historical tool responses in-place.
-    /// Stage 2: Turn-aligned compaction with hysteresis if still over budget.
-    /// Returns `(compacted_messages, was_compacted)`.
-    pub fn compact_if_needed(&self, mut messages: Vec<Value>) -> (Vec<Value>, bool) {
-        let available = self.budget.available_for_messages();
-        let total: usize = messages.iter().map(TokenEstimator::estimate_message).sum();
+    /// Tokens a summary of omitted messages may use.
+    pub fn summary_tokens(&self) -> usize {
+        (self.budget.available_for_messages() / 10).clamp(20, 1_500)
+    }
 
-        tracing::debug!(
-            total_tokens = total,
-            available = available,
-            messages = messages.len(),
-            "Context budget check"
+    /// The message that stands in for omitted ones. `request` is the user's current request if
+    /// it was among them.
+    pub fn omission_note(count: usize, request: Option<&str>, summary: &str) -> Value {
+        let mut text = format!(
+            "[Context note: {count} intermediate turns were omitted to fit the context window. The first message above is how the conversation began.]\n"
         );
+        if let Some(request) = request {
+            text.push_str(&format!("\nThe user's current request:\n{request}\n"));
+        }
+        text.push_str(&format!("\nWhat happened in the omitted part:\n{summary}"));
+        json!({
+            "role": "user",
+            "content": text,
+            "_note": true,
+            "_omitted": count,
+            "_request": request,
+        })
+    }
 
-        if total <= available || messages.len() <= self.keep_first_n + 2 {
-            return (messages, false);
+    /// Bring the message list within budget, counting `extra_tokens` that will be sent along
+    /// with it.
+    ///
+    /// 1. Shorten large tool outputs in older turns.
+    /// 2. If that is not enough, drop the oldest messages after the first one. A tool call and
+    ///    its results stay together, and the newest exchange is always kept.
+    pub fn compact(&self, messages: Vec<Value>, extra_tokens: usize) -> Compaction {
+        let count =
+            |msgs: &[Value]| -> usize { msgs.iter().map(TokenEstimator::estimate_message).sum() };
+        let available = self
+            .budget
+            .available_for_messages()
+            .saturating_sub(extra_tokens);
+        let total = count(&messages);
+        tracing::debug!(total, available, messages = messages.len(), "Context check");
+        if total <= available || messages.len() <= self.keep_first_n {
+            return Compaction {
+                messages,
+                changed: false,
+                omitted: Vec::new(),
+            };
         }
 
-        // ── Stage 1: Prune oversized historical tool responses in-place ──────────
-        let (pruned_messages, chars_saved) = self.prune_historical_tool_outputs(messages, 4);
-        messages = pruned_messages;
-
-        let pruned_total: usize = messages.iter().map(TokenEstimator::estimate_message).sum();
-        if chars_saved > 0 {
-            tracing::info!(
-                chars_saved,
-                previous_tokens = total,
-                pruned_tokens = pruned_total,
-                available,
-                "Stage 1: Pruned historical tool outputs"
-            );
+        let (mut messages, chars_saved) = self.prune_historical_tool_outputs(messages, 4);
+        if count(&messages) <= available {
+            return Compaction {
+                messages,
+                changed: chars_saved > 0,
+                omitted: Vec::new(),
+            };
         }
 
-        // If Stage 1 brought us within budget, we are done! No messages dropped.
-        if pruned_total <= available {
-            return (messages, chars_saved > 0);
-        }
-
-        // ── Stage 2: Turn-aligned compaction with hysteresis ─────────────────────
-        // Apply 20% hysteresis headroom so compaction doesn't trigger on every single turn.
-        let target_budget = (available as f64 * 0.80) as usize;
-        let target_budget = target_budget.max(available / 2);
-
-        // Pin the first N messages (original goal)
-        let mut compacted = messages[..self.keep_first_n].to_vec();
-        let used_pinned: usize = compacted.iter().map(TokenEstimator::estimate_message).sum();
-        let notice_overhead = 30;
-
-        let mut recent: Vec<Value> = Vec::new();
-        let mut used = used_pinned;
-
-        // Traverse backwards from the latest message to fit within target_budget
-        let mut idx = messages.len() - 1;
-        loop {
-            let cost = TokenEstimator::estimate_message(&messages[idx]);
-            if used + cost + notice_overhead > target_budget && !recent.is_empty() {
+        // Aim below the limit so that this does not happen again on the very next step.
+        let target = available * 8 / 10;
+        let note_overhead = 30 + self.summary_tokens().min(available / 10);
+        let mut used = count(&messages[..self.keep_first_n]) + note_overhead;
+        let mut cut = messages.len();
+        let mut end = messages.len();
+        while end > self.keep_first_n {
+            let mut start = end - 1;
+            while start > self.keep_first_n && messages[start]["role"] == "tool" {
+                start -= 1;
+            }
+            let cost = count(&messages[start..end]);
+            if cut < messages.len() && used + cost > target {
                 break;
             }
-            recent.push(messages[idx].clone());
             used += cost;
-            if idx <= self.keep_first_n {
-                break;
-            }
-            idx -= 1;
+            cut = start;
+            end = start;
         }
 
-        recent.reverse();
-
-        // Enforce LLM API sequence invariants
+        let mut recent = messages.split_off(cut);
+        let omitted = messages.split_off(self.keep_first_n);
         Self::repair_tool_call_invariants(&mut recent);
 
-        if recent.is_empty() && messages.len() > self.keep_first_n {
-            // Guarantee at least the last non-tool message is kept
-            if let Some(last_non_tool) = messages[self.keep_first_n..]
+        let mut compacted = messages;
+        if !omitted.is_empty() {
+            let dropped: usize = omitted
                 .iter()
-                .rfind(|m| m.get("role").and_then(|r| r.as_str()) != Some("tool"))
-            {
-                recent.push(last_non_tool.clone());
-            } else if let Some(last) = messages.last() {
-                recent.push(last.clone());
+                .map(|m| m["_omitted"].as_u64().unwrap_or(1) as usize)
+                .sum();
+            // The request being worked on must survive even when its message does not.
+            let request = if recent.iter().any(|m| user_input(m).is_some()) {
+                None
+            } else {
+                omitted.iter().rev().find_map(|m| {
+                    user_input(m)
+                        .or(m["_request"].as_str())
+                        .map(|r| shorten(r, 3_000, 1_000).unwrap_or_else(|| r.to_string()))
+                })
+            };
+            let digest = transcript(&omitted, 200, self.summary_tokens() * 3);
+            compacted.push(Self::omission_note(dropped, request.as_deref(), &digest));
+            tracing::info!(dropped, "Context compacted");
+        }
+        let recent_start = compacted.len();
+        compacted.extend(recent);
+
+        // The newest exchange alone can be too big: shorten its tool outputs to what fits.
+        let total = count(&compacted);
+        if total > available {
+            let tools = compacted[recent_start..]
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count();
+            let tool_tokens: usize = compacted[recent_start..]
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(TokenEstimator::estimate_message)
+                .sum();
+            let room = available.saturating_sub(total - tool_tokens);
+            let chars = (room * 5 / 2 / tools.max(1)).max(400);
+            for message in &mut compacted[recent_start..] {
+                if message["role"] == "tool"
+                    && let Some(short) = message["content"]
+                        .as_str()
+                        .and_then(|t| shorten(t, chars * 2 / 3, chars / 3))
+                {
+                    message["content"] = json!(short);
+                }
             }
         }
 
-        let omitted = messages
-            .len()
-            .saturating_sub(self.keep_first_n + recent.len());
-        if omitted > 0 {
-            compacted.push(json!({
-                "role": "system",
-                "content": format!(
-                    "[System Note: {} intermediate turns were omitted due to context window constraints ({} tokens available for messages). The conversation was seamlessly compacted. Maintain focus on your original goal.]",
-                    omitted, available
-                )
-            }));
+        Compaction {
+            messages: compacted,
+            changed: true,
+            omitted,
         }
+    }
 
-        compacted.extend(recent);
-        tracing::info!(omitted, "Context compacted (Stage 2)");
-        (compacted, true)
+    /// [`Self::compact`] without a summary step, for callers that only need the result.
+    pub fn compact_if_needed(&self, messages: Vec<Value>) -> (Vec<Value>, bool) {
+        let result = self.compact(messages, 0);
+        (result.messages, result.changed)
     }
 }
 
@@ -673,5 +816,84 @@ mod tests {
             est
         );
         assert!(est >= 1024);
+    }
+
+    #[test]
+    fn test_compaction_keeps_request_and_latest_results() {
+        let manager = ContextManager::new(ContextBudget {
+            model_window: 2_000,
+            system_prompt_tokens: 0,
+            tool_descriptor_tokens: 0,
+            response_headroom: 500,
+        });
+        let call = |id: &str| {
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+            ]})
+        };
+        let result =
+            |id: &str, text: String| json!({"role": "tool", "tool_call_id": id, "content": text});
+        let mut messages = vec![
+            json!({"role": "user", "content": "old goal", "_input": "old goal"}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": "ctx fix parser", "_input": "fix the parser"}),
+        ];
+        for i in 0..20 {
+            messages.push(call(&format!("c{i}")));
+            messages.push(result(&format!("c{i}"), format!("step {i} ").repeat(60)));
+        }
+        messages.push(call("last"));
+        messages.push(result(
+            "last",
+            format!("BEGIN {} END", "word ".repeat(9_000)),
+        ));
+
+        let out = manager.compact(messages, 100);
+        let total: usize = out
+            .messages
+            .iter()
+            .map(TokenEstimator::estimate_message)
+            .sum();
+        assert!(total <= 1_400, "still {total} tokens");
+        assert!(!out.omitted.is_empty());
+        let note = out.messages[ContextManager::NOTE_INDEX].clone();
+        assert_eq!(note["role"], "user");
+        assert!(note["content"].as_str().unwrap().contains("fix the parser"));
+        assert!(user_input(&note).is_none());
+        let last = out.messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(last.starts_with("BEGIN") && last.ends_with("END"));
+
+        // Compacting again carries the request and the running count forward.
+        let mut again = out.messages;
+        for i in 0..20 {
+            again.push(call(&format!("d{i}")));
+            again.push(result(&format!("d{i}"), format!("more {i} ").repeat(60)));
+        }
+        let second = manager.compact(again, 100);
+        let note2 = &second.messages[ContextManager::NOTE_INDEX];
+        assert!(
+            note2["content"]
+                .as_str()
+                .unwrap()
+                .contains("fix the parser")
+        );
+        assert!(note2["_omitted"].as_u64() > note["_omitted"].as_u64());
+    }
+
+    #[test]
+    fn test_close_dangling_calls() {
+        let mut messages = vec![
+            json!({"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c"}]}),
+        ];
+        close_dangling_calls(&mut messages);
+        let ids: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(messages[3]["content"], "next");
     }
 }

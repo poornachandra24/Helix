@@ -13,7 +13,39 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::core::verify::VerifyConfig;
+use crate::tools::confine::ConfineConfig;
+use crate::tools::policy::PermissionRules;
 use crate::tools::sandbox::SandboxMode;
+use crate::tools::swarm::SwarmConfig;
+
+/// Write a file only the current user can read. Used for anything holding keys or transcripts.
+pub fn write_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    restrict(path, 0o600); // the file may have existed with wider permissions
+    file.write_all(contents)
+}
+
+/// Create a directory only the current user can enter.
+pub fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    restrict(path, 0o700);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn restrict(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+pub(crate) fn restrict(_path: &std::path::Path, _mode: u32) {}
 
 /// Determines which HTTP path and payload schema the adapter uses for a provider.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -47,7 +79,9 @@ pub struct Provider {
 impl fmt::Display for Provider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key_hint = match &self.api_key {
-            Some(k) if !k.is_empty() => format!(" [key: {}***]", &k[..k.len().min(4)]),
+            Some(k) if !k.is_empty() => {
+                format!(" [key: {}***]", k.chars().take(4).collect::<String>())
+            }
             _ => " [no key]".to_string(),
         };
         write!(
@@ -79,6 +113,18 @@ pub struct AppConfig {
     /// Saved Logfire API write token. Reused across sessions until edited.
     #[serde(default)]
     pub logfire_token: Option<String>,
+    /// Standing allow/deny rules for tool calls.
+    #[serde(default)]
+    pub permissions: PermissionRules,
+    /// How changes are checked.
+    #[serde(default)]
+    pub verify: VerifyConfig,
+    /// Limits for subagents.
+    #[serde(default)]
+    pub swarm: SwarmConfig,
+    /// Where shell commands may write.
+    #[serde(default)]
+    pub confine: ConfineConfig,
 }
 
 impl Default for AppConfig {
@@ -93,6 +139,10 @@ impl Default for AppConfig {
             thinking_level: None,
             enable_telemetry: false,
             logfire_token: None,
+            permissions: PermissionRules::default(),
+            verify: VerifyConfig::default(),
+            swarm: SwarmConfig::default(),
+            confine: ConfineConfig::default(),
         }
     }
 }
@@ -184,7 +234,7 @@ impl AppConfig {
         fs::create_dir_all(&config_dir)?;
         let config_file = config_dir.join("config.toml");
         let toml_str = toml::to_string(self)?;
-        fs::write(&config_file, toml_str)?;
+        write_private(&config_file, toml_str.as_bytes())?;
         Ok(())
     }
 }
@@ -357,8 +407,15 @@ pub fn load_config() -> Result<AppConfig> {
 
     let config_file = get_config_dir()?.join("config.toml");
     if config_file.exists() {
+        // Files written by older versions were readable by other users.
+        restrict(&config_file, 0o600);
         let content = fs::read_to_string(&config_file)?;
-        if let Ok(mut config) = toml::from_str::<AppConfig>(&content) {
+        {
+            // Never fall back to defaults here: that would silently drop the user's deny rules
+            // and sandbox choice.
+            let mut config: AppConfig = toml::from_str(&content).map_err(|e| {
+                anyhow::anyhow!("Invalid configuration in {}: {e}", config_file.display())
+            })?;
             if let Some(ref m) = env_model {
                 config.active_model = m.clone();
             }
@@ -471,10 +528,8 @@ pub fn load_config() -> Result<AppConfig> {
             active_model: default_model,
             context_window_override: env_context_window,
             response_headroom: env_headroom.or(Some(2048)),
-            sandbox_mode: SandboxMode::Local,
             thinking_level: env_thinking,
-            enable_telemetry: false,
-            logfire_token: None,
+            ..AppConfig::default()
         };
         return Ok(auto_config);
     }
@@ -616,12 +671,8 @@ pub fn interactive_setup(existing: Option<AppConfig>) -> Result<AppConfig> {
         providers: vec![],
         active_provider: String::new(),
         active_model: String::new(),
-        context_window_override: None,
         response_headroom: None,
-        sandbox_mode: SandboxMode::Local,
-        thinking_level: None,
-        enable_telemetry: false,
-        logfire_token: None,
+        ..AppConfig::default()
     });
 
     loop {
@@ -861,34 +912,26 @@ pub fn interactive_setup(existing: Option<AppConfig>) -> Result<AppConfig> {
                 validate_provider_connectivity(&provider);
             }
             2 => {
-                let modes = vec![
-                    "local",
-                    "docker",
-                    "wasm",
-                    "ssh",
-                    "worktree",
-                    "< Back to main menu",
-                ];
+                let modes = vec!["local", "docker", "wasm", "worktree", "< Back to main menu"];
                 let default_sel = match config.sandbox_mode {
                     SandboxMode::Local => 0,
                     SandboxMode::Docker => 1,
                     SandboxMode::Wasm => 2,
-                    SandboxMode::SSH => 3,
-                    SandboxMode::Worktree => 4,
+                    SandboxMode::Worktree => 3,
+                    SandboxMode::SSH => 0, // not implemented
                 };
                 let selection = Select::with_theme(&ColorfulTheme::default())
                     .with_prompt("Select Sandbox Execution Mode")
                     .default(default_sel)
                     .items(&modes)
                     .interact()?;
-                if selection == 5 {
+                if selection == 4 {
                     continue;
                 }
                 config.sandbox_mode = match selection {
                     0 => SandboxMode::Local,
                     1 => SandboxMode::Docker,
                     2 => SandboxMode::Wasm,
-                    3 => SandboxMode::SSH,
                     _ => SandboxMode::Worktree,
                 };
                 config.save()?;
@@ -1174,7 +1217,12 @@ mod tests {
             sandbox_mode: SandboxMode::Local,
             thinking_level: None,
             enable_telemetry: true,
+            permissions: PermissionRules {
+                allow: vec!["bash:cargo test*".to_string()],
+                deny: vec!["read_file:.env".to_string()],
+            },
             logfire_token: Some("logfire_test_token_12345".to_string()),
+            ..AppConfig::default()
         };
 
         let serialized = toml::to_string(&config).expect("serialize config");

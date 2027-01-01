@@ -5,20 +5,212 @@
     clippy::for_kv_map
 )]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use console::style;
-use owo_colors::OwoColorize;
-use ruvector_sona::SonaEngine;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 
-use super::context::ContextManager;
+use super::checkpoint::Checkpoints;
+use super::context::{ContextManager, TokenEstimator};
 use super::metrics::{MetricsCollector, TurnTimer};
 use super::persistence::Session;
-use crate::model::{ModelAdapter, ModelResponse, ToolCall};
-use crate::tools::ToolRegistry;
+use super::verify::{self, CheckKind, Verifier};
+use crate::model::{ModelAdapter, ModelResponse, TokenUsage, ToolCall};
+use crate::tools::scope::{TurnScope, describe_call};
+use crate::tools::{ToolOutcome, ToolRegistry, ToolStatus};
+
+/// Largest tool result put into the conversation. Tools shorten their own output; this bounds
+/// the ones that do not.
+const MAX_RESULT_CHARS: usize = 16_000;
+/// How often an answer cut off by the output limit is continued.
+const MAX_CONTINUATIONS: usize = 3;
+/// How often failing tests are handed back to the model at the end of a turn.
+const MAX_TEST_ROUNDS: usize = 3;
+
+/// Returns text that arrived for the agent since it was last asked.
+pub type Inbox = Box<dyn FnMut() -> Option<String> + Send>;
+
+const SUMMARY_PROMPT: &str = "You compress the history of a coding session so that the agent can continue without it. \
+    From the transcript, write a short plain-text summary covering: what the user asked for and any constraints they gave; \
+    files read or changed and the relevant facts found in them; commands run and their outcome; decisions made; \
+    and what remains to be done. Keep exact paths, names and error messages. Do not invent anything and do not address the user.";
+
+const REFLECTION_PROMPT: &str = "You review a coding agent's failed tool calls. In at most four short lines say why they failed \
+    and what to do differently next. Refer to exact paths, arguments and errors. No preamble.";
+
+/// Whether the code changed in a turn was checked afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Verification {
+    /// Code files were changed.
+    pub edited: bool,
+    /// A command ran after the last change.
+    pub ran_command: bool,
+    /// Result of the last test, build or lint command after the last change.
+    pub last_check: Option<bool>,
+    /// That check ran tests, rather than only compiling.
+    pub tested: bool,
+}
+
+impl Verification {
+    pub fn label(&self) -> &'static str {
+        match (self.edited, self.last_check) {
+            (false, _) => "not_needed",
+            (true, None) => "unverified",
+            (true, Some(true)) => "passed",
+            (true, Some(false)) => "failed",
+        }
+    }
+
+    fn changed(&mut self, path: &str) {
+        if !is_prose(path) {
+            *self = Self {
+                edited: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn checked(&mut self, passed: bool, kind: CheckKind) {
+        self.last_check = Some(passed);
+        self.tested = kind == CheckKind::Test;
+    }
+
+    fn observe(&mut self, call: &ToolCall, outcome: &ToolOutcome) {
+        if outcome.status != ToolStatus::Ok {
+            return;
+        }
+        match call.name.as_str() {
+            "write_file" | "str_replace" => {
+                self.changed(call.args["path"].as_str().unwrap_or(""));
+            }
+            "bash" => {
+                self.ran_command = true;
+                if let Some(kind) = verify::classify(call.args["cmd"].as_str().unwrap_or("")) {
+                    self.checked(outcome.text.starts_with("exit_code=0\n"), kind);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_prose(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    matches!(ext, "md" | "txt" | "rst" | "adoc")
+}
+
+/// One line about a finished tool call.
+fn activity_line(call: &ToolCall, outcome: &ToolOutcome, seconds: u64) -> String {
+    let what = describe_call(&call.name, &call.args);
+    let first = outcome.text.lines().next().unwrap_or("");
+    let exit = first.strip_prefix("exit_code=").unwrap_or("0");
+    let (mark, mut notes) = match outcome.status {
+        ToolStatus::Ok if call.name == "bash" && exit != "0" => {
+            (style("✘").red(), vec![format!("exit {exit}")])
+        }
+        ToolStatus::Ok => (style("●").color256(150), vec![]),
+        ToolStatus::Denied | ToolStatus::Redirected => {
+            (style("✘").yellow(), vec!["declined".to_string()])
+        }
+        ToolStatus::Blocked => (
+            style("✘").yellow(),
+            vec!["blocked by your rules".to_string()],
+        ),
+        ToolStatus::Timeout => (style("✘").red(), vec!["timed out".to_string()]),
+        ToolStatus::Error => {
+            let prefix = format!("Error in tool '{}': ", call.name);
+            let error = first.strip_prefix(&prefix).unwrap_or(first);
+            (
+                style("✘").red(),
+                vec![crate::tools::output::preview(error, 90)],
+            )
+        }
+    };
+    if seconds >= 2 {
+        notes.push(format!("{seconds}s"));
+    }
+    let notes = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", notes.join(" · "))
+    };
+    format!(
+        "  {mark} {}{}",
+        style(what).color256(250),
+        style(notes).color256(243)
+    )
+}
+
+/// What happened during a turn.
+#[derive(Debug, Clone, Default)]
+pub struct TurnReport {
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub healer_retries: usize,
+    pub compacted: bool,
+    pub tools: Vec<String>,
+    /// Files changed by file tools and subagents, in order of first change.
+    pub changed: Vec<String>,
+    pub usage: TokenUsage,
+    pub verification: Verification,
+}
+
+impl TurnReport {
+    fn note_change(&mut self, path: &str) {
+        if !self.changed.iter().any(|p| p == path) {
+            self.changed.push(path.to_string());
+        }
+        self.verification.changed(path);
+    }
+}
+
+/// A message written by Helix rather than typed by the user.
+fn note(text: impl Into<String>) -> Value {
+    json!({ "role": "user", "content": text.into(), "_note": true })
+}
+
+/// Execute one call inside its own trace span.
+async fn run_tool(
+    registry: Arc<ToolRegistry>,
+    call: ToolCall,
+    scope: Arc<TurnScope>,
+) -> ToolOutcome {
+    let started = std::time::Instant::now();
+    let shown = call.clone();
+    let span = tracing::info_span!(
+        "tool_call",
+        tool.name = %call.name,
+        tool.id = %call.id,
+        tool.args = %call.args,
+        tool.success = tracing::field::Empty,
+        tool.output = tracing::field::Empty,
+        tool.error = tracing::field::Empty,
+        dataset.is_training_signal = true,
+    );
+    let outcome = scope
+        .clone()
+        .run(registry.dispatch(&call.name, call.args))
+        .instrument(span.clone())
+        .await;
+    scope.line(&activity_line(
+        &shown,
+        &outcome,
+        started.elapsed().as_secs(),
+    ));
+    let is_ok = outcome.status == ToolStatus::Ok;
+    span.record("tool.success", is_ok);
+    if !is_ok {
+        span.record("tool.error", outcome.text.as_str());
+    }
+    let preview = crate::tools::output::preview(&outcome.text, 2048);
+    span.record("tool.output", preview.as_str());
+    outcome
+}
 
 #[cfg(test)]
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -61,12 +253,15 @@ pub const GREETINGS: &[(&str, &str)] = &[
     ),
     (
         "what are you",
-        "I am Helix, a local, high-performance, tool-calling AI agent built in Rust.",
+        "This is Helix, a general-purpose AI harness that runs on your machine. The language model you configured does the thinking; Helix gives it tools, permissions, sandboxes and checks.",
     ),
-    ("who are you", "I am Helix, your local AI coding assistant."),
+    (
+        "who are you",
+        "This is Helix, a general-purpose AI harness that runs on your machine, using the language model you configured.",
+    ),
     (
         "what is this",
-        "This is Helix, an autonomous coding agent harness designed to run with local or cloud LLMs.",
+        "This is Helix, a general-purpose AI harness that runs on your machine and works with local or cloud models.",
     ),
     (
         "how does this work",
@@ -140,12 +335,30 @@ pub struct Engine {
     pub metrics: Option<MetricsCollector>,
     /// Local quantized semantic memory store.
     pub memory: Option<crate::memory::HelixMemoryEngine>,
-    /// SONA self-optimizing engine.
-    pub sona: Option<Arc<SonaEngine>>,
     pub core_tools: std::collections::HashMap<String, Arc<dyn crate::tools::Tool>>,
     pub dynamic_registry: crate::tools::SharedRegistryState,
     pub enable_reflection: bool,
     pub is_headless: bool,
+    /// Statistics of the current or most recent turn.
+    pub last_turn: TurnReport,
+    /// Snapshots for `/undo`. `None` where unsupported or unwanted.
+    pub checkpoints: Option<Checkpoints>,
+    /// Checks edits and runs the project's tests.
+    pub verifier: Option<Verifier>,
+    /// Run the project's tests at the end of a turn that changed code. A configured test command
+    /// also runs without this.
+    pub run_tests: bool,
+    /// Name of the subagent this engine runs.
+    pub agent: Option<String>,
+    /// The turn that started this subagent; it is told about tokens used.
+    pub parent: Option<Arc<TurnScope>>,
+    pub inbox: Option<Inbox>,
+    /// Scope of the current or most recent turn.
+    scope: Arc<TurnScope>,
+    /// Tokens used by subagents in earlier turns.
+    delegated: TokenUsage,
+    /// Tokens already reported to `parent`.
+    reported: TokenUsage,
 }
 
 impl Engine {
@@ -157,6 +370,7 @@ impl Engine {
         core_tools: std::collections::HashMap<String, Arc<dyn crate::tools::Tool>>,
         dynamic_registry: crate::tools::SharedRegistryState,
     ) -> Self {
+        model.set_context_window(context.budget.model_window);
         Self {
             model,
             context,
@@ -167,12 +381,38 @@ impl Engine {
             max_retries: 3,
             metrics: None,
             memory: None,
-            sona: None,
             core_tools,
             dynamic_registry,
             enable_reflection: true,
             is_headless: false,
+            last_turn: TurnReport::default(),
+            checkpoints: None,
+            verifier: None,
+            run_tests: false,
+            agent: None,
+            parent: None,
+            inbox: None,
+            scope: Arc::default(),
+            delegated: TokenUsage::default(),
+            reported: TokenUsage::default(),
         }
+    }
+
+    /// Tokens used so far, including by subagents.
+    pub fn usage(&self) -> TokenUsage {
+        let mut total = self.model.usage();
+        total.add(self.delegated);
+        total.add(self.scope.delegated().usage);
+        total
+    }
+
+    fn report_usage(&mut self) {
+        let total = self.usage();
+        if let Some(parent) = &self.parent {
+            let new = total.since(self.reported);
+            parent.delegate(|d| d.usage.add(new));
+        }
+        self.reported = total;
     }
 
     pub fn with_reflection(mut self, enabled: bool) -> Self {
@@ -188,10 +428,6 @@ impl Engine {
     pub fn with_max_iterations(mut self, iters: usize) -> Self {
         self.max_iterations = if iters == 0 { usize::MAX } else { iters };
         self
-    }
-
-    pub fn scratchpad_path(&self) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("helix_scratchpad_{}.md", self.session.id))
     }
 
     /// Dynamically updates the engine's active tool registry at runtime.
@@ -215,13 +451,8 @@ impl Engine {
         self
     }
 
-    /// Bind a SONA self-optimizing engine to projection-align memory queries.
-    pub fn with_sona(mut self, sona: SonaEngine) -> Self {
-        self.sona = Some(Arc::new(sona));
-        self
-    }
-
     pub fn update_model(&mut self, new_model: Box<dyn ModelAdapter>, new_context: ContextManager) {
+        new_model.set_context_window(new_context.budget.model_window);
         self.model = new_model;
         self.context = new_context;
     }
@@ -230,10 +461,7 @@ impl Engine {
     // Internal helpers
     // ──────────────────────────────────────────────
 
-    /// Attempt to get a valid (non-parse-error) response, retrying via the
-    /// Local Healer on malformed tool JSON.
-    ///
-    /// Returns `(response, retries_used)` so the caller can record healer activity.
+    /// Explain a malformed tool call to the model.
     fn classify_and_diagnose_parse_error(&self, error: &str, raw_text: &str) -> String {
         let mut tool_name = None;
         if let Ok(parsed) = serde_json::from_str::<Value>(raw_text) {
@@ -319,13 +547,14 @@ impl Engine {
     ///
     /// Returns `(response, retries_used)` so the caller can record healer activity.
     async fn get_valid_action(
-        &self,
+        &mut self,
         system_prompt: &str,
-        global_messages: &[Value],
+        extra_messages: &[Value],
         stream_tx: Option<UnboundedSender<String>>,
     ) -> Result<(ModelResponse, usize)> {
         let tools = self.tools.descriptors();
-        let mut local_messages = global_messages.to_vec();
+        let mut local_messages = self.global_messages.clone();
+        local_messages.extend_from_slice(extra_messages);
         let mut retries_used = 0usize;
 
         for attempt in 1..=self.max_retries {
@@ -346,14 +575,19 @@ impl Engine {
                 .await?;
 
             match response {
-                ModelResponse::ToolCalls(..) | ModelResponse::EndTurn(_) => {
+                ModelResponse::ToolCalls(..)
+                | ModelResponse::EndTurn(_)
+                | ModelResponse::Truncated(_) => {
                     return Ok((response, retries_used));
                 }
                 ModelResponse::ParseError { raw_text, error } => {
                     if let Some(ref tx_val) = stream_tx {
                         let _ = tx_val.send("\x1b[R".to_string());
                     }
-                    println!("⚠️  {}", style("[Syntax Error: Auto-healing...]").yellow());
+                    self.scope.line(&format!(
+                        "  {}",
+                        style("▲ The tool call was malformed; asking again").yellow()
+                    ));
                     tracing::warn!(%error, "Tool JSON parse error, healing");
 
                     let diagnosis = self.classify_and_diagnose_parse_error(&error, &raw_text);
@@ -370,139 +604,244 @@ impl Engine {
         anyhow::bail!("Local Healer exhausted {} retries", self.max_retries)
     }
 
-    /// Dispatch all tool calls.
-    /// - Tools that require confirmation are dispatched sequentially (interactive prompt).
-    /// - Read-only tools are dispatched in parallel via `tokio::spawn`.
+    /// Run the tool calls of one step.
     ///
-    /// Returns `(results, total_tool_count)`.
+    /// Read-only tools run concurrently first; tools that need approval then run one at a time
+    /// in their original order. If one is denied, the remaining ones are skipped. Every call gets
+    /// an outcome, in the order of `calls`.
+    ///
+    /// Dropping the returned future (Ctrl-C) stops all running tools.
     async fn dispatch_tools(
-        &self,
+        &mut self,
         calls: Vec<ToolCall>,
         stream_tx: Option<UnboundedSender<String>>,
-    ) -> (Vec<(ToolCall, String)>, usize) {
-        let total = calls.len();
-        let needs_serial = calls.iter().any(|c| {
+    ) -> Vec<(ToolCall, ToolOutcome)> {
+        let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
+        let needs_approval = |call: &ToolCall| {
             self.tools
-                .get(&c.name)
-                .map(|t| t.requires_confirmation())
-                .unwrap_or(false)
-        });
-
-        let results = if needs_serial || calls.len() == 1 {
-            let mut results = Vec::new();
-            for call in calls {
-                let requires_confirm = self
-                    .tools
-                    .get(&call.name)
-                    .map(|t| t.requires_confirmation())
-                    .unwrap_or(false);
-
-                if let Some(ref tx) = stream_tx {
-                    if requires_confirm {
-                        let _ = tx.send("\x03".to_string());
-                    } else {
-                        let _ = tx.send("\x02".to_string());
-                        let _ = tx.send(format!("\x1b[SExecuting {}...", call.name));
-                    }
-                }
-
-                let tool_span = tracing::info_span!(
-                    "tool_call",
-                    tool.name = %call.name,
-                    tool.id = %call.id,
-                    tool.args = %call.args,
-                    tool.success = tracing::field::Empty,
-                    tool.output = tracing::field::Empty,
-                    tool.error = tracing::field::Empty,
-                    dataset.is_training_signal = true,
-                );
-
-                let (result, is_ok) = {
-                    let span_clone = tool_span.clone();
-                    async {
-                        match self.tools.dispatch(&call.name, call.args.clone()).await {
-                            Ok(r) => (r, true),
-                            Err(e) => (format!("Error in tool '{}': {}", call.name, e), false),
-                        }
-                    }
-                    .instrument(span_clone)
-                    .await
-                };
-
-                tool_span.record("tool.success", is_ok);
-                if !is_ok {
-                    tool_span.record("tool.error", result.as_str());
-                }
-                let preview = if result.len() > 2048 {
-                    format!("{}... (truncated)", &result[..2048])
-                } else {
-                    result.clone()
-                };
-                tool_span.record("tool.output", preview.as_str());
-
-                results.push((call, result));
-            }
-            results
-        } else {
-            if let Some(ref tx) = stream_tx {
-                let _ = tx.send(format!(
-                    "\x1b[SRunning {} tools concurrently...",
-                    calls.len()
-                ));
-            }
-            let mut handles = Vec::new();
-            for call in &calls {
-                let name = call.name.clone();
-                let args = call.args.clone();
-                let id = call.id.clone();
-                let registry = Arc::clone(&self.tools);
-
-                let tool_span = tracing::info_span!(
-                    "tool_call",
-                    tool.name = %name,
-                    tool.id = %id,
-                    tool.args = %args,
-                    tool.success = tracing::field::Empty,
-                    tool.output = tracing::field::Empty,
-                    tool.error = tracing::field::Empty,
-                    dataset.is_training_signal = true,
-                );
-                let span_for_instrument = tool_span.clone();
-
-                handles.push(tokio::spawn(
-                    async move {
-                        let (res, is_ok) = match registry.dispatch(&name, args).await {
-                            Ok(r) => (r, true),
-                            Err(e) => (format!("Error in tool '{}': {}", name, e), false),
-                        };
-                        tool_span.record("tool.success", is_ok);
-                        if !is_ok {
-                            tool_span.record("tool.error", res.as_str());
-                        }
-                        let preview = if res.len() > 2048 {
-                            format!("{}... (truncated)", &res[..2048])
-                        } else {
-                            res.clone()
-                        };
-                        tool_span.record("tool.output", preview.as_str());
-                        res
-                    }
-                    .instrument(span_for_instrument),
-                ));
-            }
-
-            let mut results = Vec::new();
-            for (call, handle) in calls.into_iter().zip(handles) {
-                let result = match handle.await {
-                    Ok(r) => r,
-                    Err(e) => format!("Task join error: {}", e),
-                };
-                results.push((call, result));
-            }
-            results
+                .get(&call.name)
+                .is_some_and(|t| t.requires_confirmation())
         };
+        let (serial, parallel): (Vec<usize>, Vec<usize>) =
+            (0..calls.len()).partition(|&i| needs_approval(&calls[i]));
 
-        (results, total)
+        if !parallel.is_empty() {
+            if let Some(ref tx) = stream_tx {
+                let _ = tx.send("\x02".to_string());
+                let status = if parallel.len() == 1 {
+                    let call = &calls[parallel[0]];
+                    format!("\x1b[S{}", describe_call(&call.name, &call.args))
+                } else {
+                    format!("\x1b[SRunning {} lookups", parallel.len())
+                };
+                let _ = tx.send(status);
+            }
+            let mut running = tokio::task::JoinSet::new();
+            for i in parallel {
+                let registry = Arc::clone(&self.tools);
+                let call = calls[i].clone();
+                let scope = Arc::clone(&self.scope);
+                running.spawn(async move { (i, run_tool(registry, call, scope).await) });
+            }
+            while let Some(finished) = running.join_next().await {
+                match finished {
+                    Ok((i, outcome)) => outcomes[i] = Some(outcome),
+                    Err(e) => tracing::error!("Tool task failed: {e}"),
+                }
+            }
+        }
+
+        let mut declined = None;
+        for i in serial {
+            if let Some(status) = declined {
+                outcomes[i] = Some(ToolOutcome {
+                    status,
+                    text: "Skipped: an earlier call in this step was declined.".to_string(),
+                });
+                continue;
+            }
+            if let Some(ref tx) = stream_tx {
+                let _ = tx.send("\x02".to_string());
+                let call = &calls[i];
+                let _ = tx.send(format!("\x1b[S{}", describe_call(&call.name, &call.args)));
+            }
+            let mut running = tokio::task::JoinSet::new();
+            running.spawn(run_tool(
+                Arc::clone(&self.tools),
+                calls[i].clone(),
+                Arc::clone(&self.scope),
+            ));
+            match running.join_next().await {
+                Some(Ok(outcome)) => {
+                    if matches!(outcome.status, ToolStatus::Denied | ToolStatus::Redirected) {
+                        declined = Some(outcome.status);
+                    }
+                    outcomes[i] = Some(outcome);
+                }
+                Some(Err(e)) => tracing::error!("Tool task failed: {e}"),
+                None => {}
+            }
+        }
+
+        calls
+            .into_iter()
+            .zip(outcomes)
+            .map(|(call, outcome)| {
+                let outcome = outcome.unwrap_or_else(|| ToolOutcome {
+                    status: ToolStatus::Error,
+                    text: format!("Error in tool '{}': it crashed", call.name),
+                });
+                (call, outcome)
+            })
+            .collect()
+    }
+
+    /// Apply tools that were loaded or unloaded since the last step.
+    fn refresh_tools(&mut self) {
+        let mut rebuilt = ToolRegistry::new();
+        {
+            let Ok(mut state) = self.dynamic_registry.lock() else {
+                return;
+            };
+            if !state.changed {
+                return;
+            }
+            state.changed = false;
+            for tool in self.core_tools.values() {
+                rebuilt.register_arc(tool.clone());
+            }
+            for name in &state.active_tools {
+                if self.core_tools.contains_key(name) {
+                    tracing::warn!(tool = %name, "MCP tool ignored: it has the name of a built-in tool");
+                } else if let Some(tool) = state.all_mcp_tools.get(name) {
+                    rebuilt.register_arc(tool.clone());
+                }
+            }
+        }
+        self.update_tools(rebuilt);
+    }
+
+    /// Loaded skills, as a message sent with each call but not kept in the history.
+    fn skills_message(&self) -> Option<Value> {
+        let state = self.dynamic_registry.lock().ok()?;
+        let mut names: Vec<&String> = state.active_skills.iter().collect();
+        names.sort();
+        let sections: Vec<String> = names
+            .into_iter()
+            .filter_map(|name| {
+                let content = state.all_skills.get(name)?;
+                Some(format!("--- Skill: {name} ---\n{}", content.trim()))
+            })
+            .collect();
+        if sections.is_empty() {
+            return None;
+        }
+        Some(note(format!(
+            "<helix-context>\nSkills you have loaded:\n{}\n</helix-context>",
+            sections.join("\n\n")
+        )))
+    }
+
+    /// Keep the history within the context window, replacing dropped messages with a summary.
+    async fn compact_history(
+        &mut self,
+        extra_tokens: usize,
+        stream_tx: &Option<UnboundedSender<String>>,
+    ) {
+        let compaction = self
+            .context
+            .compact(std::mem::take(&mut self.global_messages), extra_tokens);
+        // From here on the history is valid even if this future is dropped: the note already
+        // contains a mechanical digest of what was omitted.
+        self.global_messages = compaction.messages;
+        self.last_turn.compacted |= compaction.changed;
+        if compaction.omitted.is_empty() {
+            return;
+        }
+        if let Some(tx) = stream_tx {
+            let _ = tx.send("\x1b[T  Compact: summarizing older messages".to_string());
+        }
+
+        let max_tokens = self.context.summary_tokens();
+        let input_chars = self.context.budget.available_for_messages() * 2;
+        let request = json!({
+            "role": "user",
+            "content": format!(
+                "Summarize in at most {} words.\n\n<transcript>\n{}\n</transcript>",
+                max_tokens / 2,
+                super::context::transcript(&compaction.omitted, 1_500, input_chars)
+            ),
+        });
+        let summary = match self
+            .model
+            .call(SUMMARY_PROMPT, &[request], vec![], None)
+            .await
+        {
+            Ok(ModelResponse::EndTurn(text) | ModelResponse::Truncated(text)) => text,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!("Could not summarize omitted messages: {e}");
+                return;
+            }
+        };
+        if summary.trim().is_empty() {
+            return;
+        }
+        let summary = crate::tools::output::preview(summary.trim(), max_tokens * 4);
+        let current = &mut self.global_messages[ContextManager::NOTE_INDEX];
+        let count = current["_omitted"].as_u64().unwrap_or(0) as usize;
+        *current = ContextManager::omission_note(count, current["_request"].as_str(), &summary);
+    }
+
+    /// Ask the model, without tools, why the calls failed and add its advice to the history.
+    async fn reflect(
+        &mut self,
+        failures: &[(String, String)],
+        stream_tx: &Option<UnboundedSender<String>>,
+    ) {
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(format!(
+                "\x1b[T    [Self-Correction] '{}' failed. Reflecting...",
+                style(&failures[0].0).cyan()
+            ));
+        }
+        let failed: Vec<String> = failures
+            .iter()
+            .map(|(tool, error)| format!("{tool}: {}", crate::tools::output::preview(error, 1_500)))
+            .collect();
+        let recent = &self.global_messages[self.global_messages.len().saturating_sub(12)..];
+        let request = json!({
+            "role": "user",
+            "content": format!(
+                "<transcript>\n{}\n</transcript>\n\nFailed calls:\n{}",
+                super::context::transcript(recent, 600, 6_000),
+                failed.join("\n\n")
+            ),
+        });
+        let advice = match self
+            .model
+            .call(REFLECTION_PROMPT, &[request], vec![], None)
+            .await
+        {
+            Ok(ModelResponse::EndTurn(text)) if !text.trim().is_empty() => text,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!("Reflection failed: {e}");
+                return;
+            }
+        };
+        let advice = crate::tools::output::preview(advice.trim(), 1_200);
+        if let Some(tx) = stream_tx {
+            for line in advice.lines() {
+                let _ = tx.send(format!(
+                    "\x1b[T    {} {}",
+                    style("│").magenta().dim(),
+                    style(line).color256(246)
+                ));
+            }
+        }
+        self.global_messages
+            .push(note(format!("[Note on the failed calls]\n{advice}")));
     }
 
     // ──────────────────────────────────────────────
@@ -535,13 +874,14 @@ impl Engine {
             output_len = tracing::field::Empty,
             tool_calls_count = tracing::field::Empty,
             steps_count = tracing::field::Empty,
-            sona_quality = tracing::field::Empty,
+            turn_quality = tracing::field::Empty,
             dataset.is_training_signal = true,
             dataset.quality_tier = tracing::field::Empty,
             dataset.tools_used = tracing::field::Empty,
             dataset.has_healer_retries = tracing::field::Empty,
             dataset.healer_retry_count = tracing::field::Empty,
             dataset.is_successful = tracing::field::Empty,
+            dataset.verification = tracing::field::Empty,
         )
     )]
     pub async fn run_turn_with_images(
@@ -555,23 +895,12 @@ impl Engine {
         tracing::Span::current().record("turn", turn_index);
         let timer = TurnTimer::start(input);
 
-        // Per-turn counters — accumulated across all steps in this turn
-        let mut turn_tool_calls: usize = 0;
-        let mut turn_healer_retries: usize = 0;
-        let mut turn_compaction_fired = false;
-        let mut turn_steps: usize = 0;
-
-        let query_embedding = if let Some(ref mut memory_engine) = self.memory {
-            memory_engine
-                .embed_text(input)
-                .unwrap_or_else(|_| vec![0.0; 384])
-        } else {
-            vec![0.0; 384]
-        };
-        let sona_trajectory = self
-            .sona
-            .as_deref()
-            .map(|s| s.begin_trajectory(query_embedding.clone()));
+        self.last_turn = TurnReport::default();
+        self.delegated.add(self.scope.delegated().usage);
+        self.scope = TurnScope::new(stream_tx.clone(), self.agent.clone());
+        let usage_before = self.usage();
+        // A cancelled turn can leave calls without results.
+        super::context::close_dangling_calls(&mut self.global_messages);
 
         // ── Check Greetings Cache (Lexical check) ─────────────────────────────
         let cleaned = input.trim().to_lowercase();
@@ -625,15 +954,7 @@ impl Engine {
                 .push(json!({"role": "assistant", "content": response}));
             self.session
                 .append(json!({"event": "assistant_output", "content": response}))?;
-
-            // Commit to memory
-            if let Some(ref mut memory_engine) = self.memory
-                && let Ok(workspace_dir) = std::env::current_dir()
-            {
-                let workspace_str = workspace_dir.to_string_lossy().to_string();
-                let memory_text = format!("User: {}\nAssistant: {}", input, response);
-                let _ = memory_engine.insert(&memory_text, None, &workspace_str);
-            }
+            self.scope.close();
 
             // Record metrics
             if let Some(ref mut collector) = self.metrics {
@@ -650,112 +971,40 @@ impl Engine {
             return Ok(response);
         }
 
-        let user_content = if images.is_empty() {
-            json!(input)
-        } else {
-            build_user_content_with_images(input, images)?
-        };
-        self.global_messages
-            .push(json!({"role": "user", "content": user_content}));
         self.session.append(
             json!({"event": "user_input", "content": input, "images_count": images.len()}),
         )?;
 
-        // Ensure no stale scratchpad is left over at the start of the turn.
-        // It will be dynamically re-initialized in run_turn_inner if the agent calls any tools.
-        let _ = std::fs::remove_file(self.scratchpad_path());
+        // Everything that varies per turn goes into the message, not the system prompt, so that
+        // providers can reuse their prompt cache.
+        let context_block = self.turn_context(input, &stream_tx);
+        let prompt = format!("{input}\n\n<helix-context>\n{context_block}</helix-context>");
+        let user_content = if images.is_empty() {
+            json!(prompt)
+        } else {
+            build_user_content_with_images(&prompt, images)?
+        };
+        self.global_messages
+            .push(json!({"role": "user", "content": user_content, "_input": input}));
 
-        // 1. Retrieve relevant workspace memories and append them to the system prompt
-        let mut final_system_prompt = system_prompt.to_string();
-        let current_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-        final_system_prompt.push_str(&format!(
-            "\n\n### SYSTEM TEMPORAL CONTEXT:\n- Current Local Time: {}\n",
-            current_time
-        ));
-        let mut retrieved_texts = Vec::new();
-        if let Some(ref mut memory_engine) = self.memory {
-            if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
-                let _ = tx.send("\x1b[SQuerying semantic memory...".to_string());
-            }
-            if let Ok(workspace_dir) = std::env::current_dir() {
-                let workspace_str = workspace_dir.to_string_lossy().to_string();
-                if let Ok(matches) =
-                    memory_engine.search(input, self.sona.as_deref(), &workspace_str, 5)
-                {
-                    if !matches.is_empty() {
-                        if let Some(ref tx) = stream_tx {
-                            let bullet = style("◆").color256(81);
-                            let sona_hint = if self.sona.is_some() {
-                                format!(" {}", style("(adapted via Micro-LoRA)").color256(243))
-                            } else {
-                                String::new()
-                            };
-                            let msg = format!(
-                                "  {} Memory: Found {} relevant workspace memories{}",
-                                bullet,
-                                style(matches.len()).bold().color256(253),
-                                sona_hint
-                            );
-                            let _ = tx.send(format!("\x1b[T{}", msg));
-                        }
-                        let mut memory_str =
-                            String::from("\n\n### RELEVANT MEMORIES (from this workspace):\n");
-                        for m in matches {
-                            memory_str
-                                .push_str(&format!("- {} (similarity: {:.2})\n", m.text, m.score));
-                            retrieved_texts.push(m.text.clone());
-                        }
-                        final_system_prompt.push_str(&memory_str);
-                    } else if let Some(ref tx) = stream_tx {
-                        let bullet = style("◇").color256(244);
-                        let msg = format!(
-                            "  {} Memory: No matching memories found in workspace",
-                            bullet
-                        );
-                        let _ = tx.send(format!("\x1b[T{}", msg));
-                    }
-                }
-            }
-        }
-
-        let mut executed_tools = Vec::new();
         let stream_tx_clone = stream_tx.clone();
-        let result = self
-            .run_turn_inner(
-                &final_system_prompt,
-                input,
-                stream_tx,
-                &mut turn_steps,
-                &mut turn_tool_calls,
-                &mut turn_healer_retries,
-                &mut turn_compaction_fired,
-                &mut executed_tools,
-            )
-            .await;
+        let result = self.run_turn_inner(system_prompt, input, stream_tx).await;
+        self.scope.close();
+        self.last_turn.usage = self.usage().since(usage_before);
+        self.report_usage();
+        let turn = self.last_turn.clone();
 
-        if !executed_tools.is_empty() {
-            if let Some(ref tx) = stream_tx_clone {
-                let mut counts = std::collections::HashMap::new();
-                for t in &executed_tools {
-                    *counts.entry(t).or_insert(0) += 1;
+        if let Some(ref tx) = stream_tx_clone {
+            let warning = match (turn.verification.label(), turn.verification.ran_command) {
+                ("unverified", false) => "  ▲ Code was changed but not tested",
+                ("unverified", true) => {
+                    "  ▲ Code was changed, and commands were run, but no test, build or check passed or failed"
                 }
-                let mut parts = Vec::new();
-                for (name, count) in counts {
-                    if count > 1 {
-                        parts.push(format!("{} ({})", name, count));
-                    } else {
-                        parts.push(name.clone());
-                    }
-                }
-                parts.sort();
-                let summary = format!(
-                    "  ● [Executed {} tool{}: {}]",
-                    executed_tools.len(),
-                    if executed_tools.len() > 1 { "s" } else { "" },
-                    parts.join(", ")
-                );
-                let _ = tx.send(format!("\x1b[T{}", style(summary).color256(243)));
+                ("failed", _) => "  ▲ The last check after the code change failed",
+                _ => "",
+            };
+            if !warning.is_empty() {
+                let _ = tx.send(format!("\x1b[T{}", style(warning).yellow()));
             }
         }
 
@@ -777,95 +1026,33 @@ impl Engine {
 
         // Record metrics regardless of success/failure
         if let Some(ref mut collector) = self.metrics {
-            let m = timer.finish(
+            let mut m = timer.finish(
                 turn_index,
-                turn_steps,
-                turn_tool_calls,
-                turn_healer_retries,
-                turn_compaction_fired,
+                turn.steps,
+                turn.tool_calls,
+                turn.healer_retries,
+                turn.compacted,
                 result.is_err(),
             );
+            m.usage = turn.usage;
             collector.record(m);
         }
 
-        // Finalize SONA Trajectory
-        let mut recorded_quality: Option<f32> = None;
-        if let (Some(sona_engine), Some(mut trajectory)) = (self.sona.clone(), sona_trajectory) {
-            let is_err = result.is_err();
-            let mut quality = 1.0f32;
-            quality -= (turn_healer_retries as f32) * 0.15;
-            if turn_compaction_fired {
-                quality -= 0.20;
+        // Heuristic turn quality for telemetry. Work that was not checked is never rated high.
+        let quality = if result.is_err() {
+            0.0
+        } else {
+            let mut q = 1.0 - turn.healer_retries as f64 * 0.15;
+            if turn.compacted {
+                q -= 0.20;
             }
-            let step_penalty = (turn_steps as f32 / 20.0).min(0.3);
-            quality -= step_penalty;
-            if is_err {
-                quality = 0.0;
+            q -= (turn.steps as f64 / 20.0).min(0.3);
+            match turn.verification.label() {
+                "unverified" => q.clamp(0.0, 0.79),
+                "failed" => q.clamp(0.0, 0.49),
+                _ => q.clamp(0.0, 1.0),
             }
-            let final_quality = quality.clamp(0.0, 1.0);
-            recorded_quality = Some(final_quality);
-
-            // Compute target embedding based on retrieved memories
-            let mut avg_target = vec![0.0f32; 384];
-            let mut count = 0;
-            if let Some(ref mut memory_engine) = self.memory {
-                for text in &retrieved_texts {
-                    if let Ok(emb) = memory_engine.embed_text(text) {
-                        for (i, val) in emb.iter().enumerate() {
-                            avg_target[i] += val;
-                        }
-                        count += 1;
-                    }
-                }
-            }
-            if count > 0 {
-                for val in avg_target.iter_mut() {
-                    *val /= count as f32;
-                }
-            } else {
-                avg_target = query_embedding.clone();
-            }
-
-            // Train the LoRA projection to map from the query embedding to the target (successful document centroid)
-            trajectory.add_step(query_embedding, avg_target, final_quality);
-            trajectory.set_model_route(self.model.model_name());
-
-            sona_engine.end_trajectory(trajectory, final_quality);
-            if let Some(ref tx) = stream_tx_clone {
-                let sona_tag = style("sona").color256(242);
-                let quality_colored = if final_quality > 0.8 {
-                    style(format!("{:.2}", final_quality)).green()
-                } else if final_quality > 0.5 {
-                    style(format!("{:.2}", final_quality)).yellow()
-                } else {
-                    style(format!("{:.2}", final_quality)).red()
-                };
-                let _ = tx.send(format!(
-                    "\x1b[T  {} [sona] quality {}",
-                    style("·").color256(242),
-                    quality_colored
-                ));
-                let sona_clone = sona_engine.clone();
-                let tx_clone = tx.clone();
-                let sona_tag_clone = sona_tag.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Some(log_msg) = sona_clone.tick() {
-                        let _ = tx_clone.send(format!(
-                            "\x1b[T  {} Background loop tick: {}",
-                            sona_tag_clone,
-                            style(log_msg).color256(117)
-                        ));
-                    }
-                });
-            } else {
-                let sona_clone = sona_engine.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Some(log_msg) = sona_clone.tick() {
-                        tracing::info!("{}", log_msg);
-                    }
-                });
-            }
-        }
+        };
 
         let span = tracing::Span::current();
         let is_ok = result.is_ok();
@@ -885,40 +1072,75 @@ impl Engine {
                 span.record("output_len", 0usize);
             }
         }
-        span.record("tool_calls_count", turn_tool_calls);
-        span.record("steps_count", turn_steps);
-        if let Some(q) = recorded_quality {
-            span.record("sona_quality", q as f64);
-        }
-
-        let quality_tier = match recorded_quality {
-            Some(q) if q >= 0.8 => "high",
-            Some(q) if q >= 0.5 => "medium",
-            Some(_) => "low",
-            None => {
-                if is_ok && turn_healer_retries == 0 {
-                    "high"
-                } else if is_ok {
-                    "medium"
-                } else {
-                    "low"
-                }
-            }
+        span.record("tool_calls_count", turn.tool_calls);
+        span.record("steps_count", turn.steps);
+        span.record("turn_quality", quality);
+        let quality_tier = match quality {
+            q if q >= 0.8 => "high",
+            q if q >= 0.5 => "medium",
+            _ => "low",
         };
         span.record("dataset.quality_tier", quality_tier);
+        span.record("dataset.verification", turn.verification.label());
 
-        let mut unique_tools = executed_tools.clone();
+        let mut unique_tools = turn.tools.clone();
         unique_tools.sort();
         unique_tools.dedup();
-        let tools_used = unique_tools.join(",");
-        span.record("dataset.tools_used", tools_used.as_str());
-
-        span.record("dataset.has_healer_retries", turn_healer_retries > 0);
-        span.record("dataset.healer_retry_count", turn_healer_retries);
+        span.record("dataset.tools_used", unique_tools.join(",").as_str());
+        span.record("dataset.has_healer_retries", turn.healer_retries > 0);
+        span.record("dataset.healer_retry_count", turn.healer_retries);
         span.record("dataset.is_successful", is_ok);
 
-        let _ = std::fs::remove_file(self.scratchpad_path());
         result
+    }
+
+    /// Time, relevant memories and project facts for the current request.
+    fn turn_context(&mut self, input: &str, stream_tx: &Option<UnboundedSender<String>>) -> String {
+        let mut out = format!(
+            "Current time: {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M")
+        );
+        let (Some(memory), Ok(workspace)) = (self.memory.as_mut(), std::env::current_dir()) else {
+            return out;
+        };
+        let send = |text: String| {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(text);
+            }
+        };
+        send("\x02".to_string());
+        send("\x1b[SQuerying semantic memory...".to_string());
+        let workspace = workspace.to_string_lossy();
+        let ontology =
+            crate::memory::ontology::format_prompt_context(&memory.db, &workspace, input, 8);
+        if !ontology.is_empty() {
+            out.push_str(ontology.trim());
+            out.push('\n');
+        }
+        match memory.search(input, &workspace, 5) {
+            Ok(matches) if !matches.is_empty() => {
+                send(format!(
+                    "\x1b[T  {} Memory: Found {} relevant workspace memories",
+                    style("◆").color256(81),
+                    style(matches.len()).bold().color256(253),
+                ));
+                out.push_str(
+                    "Notes from earlier sessions in this workspace (may be outdated; check before relying on them):\n",
+                );
+                for m in matches {
+                    out.push_str(&format!(
+                        "- {}\n",
+                        crate::tools::output::preview(&m.text, 800)
+                    ));
+                }
+            }
+            Ok(_) => send(format!(
+                "\x1b[T  {} Memory: No matching memories found in workspace",
+                style("◇").color256(244)
+            )),
+            Err(e) => tracing::warn!("Memory search failed: {e}"),
+        }
+        out
     }
 
     async fn run_turn_inner(
@@ -926,418 +1148,194 @@ impl Engine {
         system_prompt: &str,
         input: &str,
         stream_tx: Option<UnboundedSender<String>>,
-        steps_out: &mut usize,
-        tool_calls_out: &mut usize,
-        healer_retries_out: &mut usize,
-        compaction_fired_out: &mut bool,
-        executed_tools: &mut Vec<String>,
     ) -> Result<String> {
+        // Text of an answer that is arriving in several parts because of the output limit.
+        let mut partial = String::new();
+        let mut continuations = 0;
+        let mut asked_to_verify = false;
+        let mut test_rounds = 0;
+        let mut empty_replies = 0;
+        if let Some(verifier) = &mut self.verifier {
+            verifier.begin_turn().await;
+        }
+
         for step in 1..=self.max_iterations {
-            *steps_out = step;
+            self.last_turn.steps = step;
             tracing::info!(step, max = self.max_iterations, "Agent step");
-
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send(format!("\x1b[SWorking (step {})...", step));
+                let _ = tx.send("\x02".to_string());
+                let _ = tx.send(format!("\x1b[SThinking (step {step})"));
             }
-
-            let (compacted, was_compacted) =
-                self.context.compact_if_needed(self.global_messages.clone());
-            if was_compacted {
-                *compaction_fired_out = true;
-                tracing::info!("Context compacted at step {}", step);
-                if let Some(ref tx) = stream_tx {
-                    let msg = "  Compact: shrinking message history".to_string();
-                    let _ = tx.send(format!("\x1b[T{}", msg));
-                }
-            }
-            self.global_messages = compacted;
-
-            // Check if dynamic registry state has changed
-            let mut rebuilt_tools = None;
+            if step > 1
+                && let Some(news) = self.inbox.as_mut().and_then(|inbox| inbox())
             {
-                let mut state = self.dynamic_registry.lock().unwrap();
-                if state.changed {
-                    state.changed = false;
-                    let mut new_tools = ToolRegistry::new();
-                    // Register all core tools
-                    for (_name, tool) in &self.core_tools {
-                        new_tools.register_arc(tool.clone());
-                    }
-                    // Register all active MCP tools
-                    for active_t in &state.active_tools {
-                        if let Some(tool) = state.all_mcp_tools.get(active_t) {
-                            new_tools.register_arc(tool.clone());
-                        }
-                    }
-                    rebuilt_tools = Some(new_tools);
-                }
-            }
-            if let Some(new_tools) = rebuilt_tools {
-                self.update_tools(new_tools);
+                self.session
+                    .append(json!({"event": "user_note", "content": &news}))?;
+                self.global_messages.push(note(news));
             }
 
-            // Dynamic workspace scratchpad injection
-            let mut step_system_prompt = system_prompt.to_string();
-            // Append dynamically active skills
-            {
-                let state = self.dynamic_registry.lock().unwrap();
-                let mut skill_sections = Vec::new();
-                for active_s in &state.active_skills {
-                    if let Some(content) = state.all_skills.get(active_s) {
-                        skill_sections.push(format!(
-                            "--- Skill: {} ---\n{}",
-                            active_s,
-                            content.trim()
-                        ));
-                    }
-                }
-                if !skill_sections.is_empty() {
-                    step_system_prompt.push_str(&format!(
-                        "\n\nYou have the following domain-specific skills loaded in your context:\n{}",
-                        skill_sections.join("\n\n")
-                    ));
-                }
-            }
+            self.refresh_tools();
 
-            if let Ok(scratchpad_content) = std::fs::read_to_string(self.scratchpad_path()) {
-                if !scratchpad_content.trim().is_empty() {
-                    step_system_prompt.push_str(&format!(
-                        "\n\n### ACTIVE WORKSPACE SCRATCHPAD & PLANNING LOG:\n{}\n",
-                        scratchpad_content
-                    ));
-                }
+            // Sent with this call only.
+            let mut extra: Vec<Value> = self.skills_message().into_iter().collect();
+            if !partial.is_empty() {
+                extra.push(json!({"role": "assistant", "content": partial}));
+                extra.push(note(
+                    "Your answer was cut off by the output limit. Continue exactly where it stopped, without repeating anything.",
+                ));
+            } else if empty_replies > 0 {
+                extra.push(note(
+                    "Your last reply was empty. Continue the task with a tool call, or give your final answer.",
+                ));
             }
+            let extra_tokens = extra.iter().map(TokenEstimator::estimate_message).sum();
+            self.compact_history(extra_tokens, &stream_tx).await;
 
-            let tx = stream_tx.clone();
             let (response, retries) = self
-                .get_valid_action(&step_system_prompt, &self.global_messages, tx)
+                .get_valid_action(system_prompt, &extra, stream_tx.clone())
                 .await?;
-            *healer_retries_out += retries;
+            self.last_turn.healer_retries += retries;
+            self.report_usage();
 
-            match response {
-                ModelResponse::EndTurn(text) => {
+            let (calls, message) = match response {
+                ModelResponse::Truncated(text) if continuations < MAX_CONTINUATIONS => {
+                    continuations += 1;
+                    partial.push_str(&text);
+                    continue;
+                }
+                ModelResponse::EndTurn(text) | ModelResponse::Truncated(text) => {
+                    let text = std::mem::take(&mut partial) + &text;
+                    if text.trim().is_empty() {
+                        empty_replies += 1;
+                        if empty_replies > 1 {
+                            anyhow::bail!("The model returned an empty answer twice");
+                        }
+                        continue;
+                    }
                     self.session
                         .append(json!({"event": "end_turn", "content": &text}))?;
                     self.global_messages
                         .push(json!({"role": "assistant", "content": &text}));
 
+                    if test_rounds < MAX_TEST_ROUNDS
+                        && let Some(failure) = self.test_changes(&stream_tx).await
+                    {
+                        test_rounds += 1;
+                        if test_rounds < MAX_TEST_ROUNDS {
+                            self.global_messages.push(note(failure));
+                            continue;
+                        }
+                    }
+
+                    // Without a user watching, ask once for untested code to be checked. Only when
+                    // commands may actually run.
+                    let check = &self.last_turn.verification;
+                    if self.is_headless
+                        && !asked_to_verify
+                        && check.edited
+                        && !check.ran_command
+                        && check.last_check.is_none()
+                        && self.tools.get("bash").is_some()
+                        && crate::cli::helpers::is_autonomous()
+                    {
+                        asked_to_verify = true;
+                        self.global_messages.push(note(
+                            "You changed code but ran nothing afterwards. Check the change with the project's tests, build or a quick script, fix any problem, then give your final answer. If it cannot be checked here, say why.",
+                        ));
+                        if let Some(ref tx) = stream_tx {
+                            let _ =
+                                tx.send("\x1b[T\n  ● Asking for the change to be checked".into());
+                        }
+                        continue;
+                    }
                     return Ok(text);
                 }
+                ModelResponse::ToolCalls(calls, message) => (calls, message),
+                ModelResponse::ParseError { error, .. } => {
+                    anyhow::bail!("Unresolved tool call error: {error}")
+                }
+            };
 
-                ModelResponse::ToolCalls(calls, raw_msg) => {
-                    if let Some(ref tx) = stream_tx {
-                        let _ = tx.send("\x1b[R".to_string());
-                    }
-                    // Initialize the workspace scratchpad on the fly in temp dir when the first tool is called
-                    let sp_path = self.scratchpad_path();
-                    if !sp_path.exists() {
-                        let scratchpad_header = format!(
-                            "# Helix Scratchpad & Planning Log\n\n**Current Goal**: {}\n",
-                            input
+            partial.clear();
+            empty_replies = 0;
+            if let Some(ref tx) = stream_tx {
+                let _ = tx.send("\x1b[R".to_string());
+            }
+            self.begin_checkpoint(&calls, input);
+
+            self.last_turn.tool_calls += calls.len();
+            self.last_turn
+                .tools
+                .extend(calls.iter().map(|c| c.name.clone()));
+            self.session.append(json!({
+                "event": "tool_calls",
+                "tools": calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                "message": &message,
+            }))?;
+            self.global_messages.push(message);
+
+            let mut results = self.dispatch_tools(calls, stream_tx.clone()).await;
+            self.record_changes(&mut results).await;
+            let mut failures = Vec::new();
+            let mut denied = None;
+            let mut images: Vec<(String, String)> = Vec::new();
+            for (call, outcome) in results {
+                let text = match parse_image_attachment(&outcome.text) {
+                    Some((path, mime, bytes, data_url)) => {
+                        let text = format!(
+                            "Image '{path}' loaded ({mime}, {bytes} bytes) and attached in the following user message for visual inspection."
                         );
-                        let _ = std::fs::write(&sp_path, &scratchpad_header);
+                        images.push((path, data_url));
+                        text
                     }
-                    for call in &calls {
-                        executed_tools.push(call.name.clone());
+                    None => outcome.text,
+                };
+                match outcome.status {
+                    ToolStatus::Denied if denied.is_none() => denied = Some(text.clone()),
+                    ToolStatus::Error | ToolStatus::Timeout => {
+                        failures.push((call.name.clone(), text.clone()));
                     }
-
-                    self.global_messages.push(raw_msg);
-
-                    self.session.append(json!({
-                        "event": "tool_calls",
-                        "tools": calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
-                    }))?;
-
-                    let (results, dispatched) = self.dispatch_tools(calls, stream_tx.clone()).await;
-                    *tool_calls_out += dispatched;
-
-                    let mut step_failures = Vec::new();
-                    let mut pending_images: Vec<(String, String)> = Vec::new();
-                    for (call, raw_result) in results {
-                        let result = if let Some((path, mime, bytes, data_url)) =
-                            parse_image_attachment(&raw_result)
-                        {
-                            pending_images.push((path.clone(), data_url));
-                            format!(
-                                "Image '{}' loaded ({}, {} bytes) and attached in the following user message for visual inspection.",
-                                path, mime, bytes
-                            )
-                        } else {
-                            raw_result
-                        };
-
-                        tracing::debug!(tool = %call.name, result = %result, "Tool result");
-                        self.session.append(json!({
-                            "event": "tool_result",
-                            "tool":   call.name,
-                            "result": &result,
-                        }))?;
-
-                        if result.contains("User denied ") {
-                            if let Some(ref tx) = stream_tx {
-                                let _ = tx.send("\x03".to_string());
-                            }
-                            anyhow::bail!("Action authorization denied by user.");
-                        }
-
-                        let is_failure = result.contains("Error")
-                            || result.contains("failed")
-                            || result.contains("permission denied");
-                        if is_failure {
-                            step_failures.push((call.name.clone(), result.clone()));
-                        }
-
-                        // Truncate massively long tool outputs to prevent context window overflow / 500 errors
-                        let max_chars = 16_000;
-                        let content = if result.len() > max_chars {
-                            let head_end = result.floor_char_boundary(max_chars / 2);
-                            let tail_start =
-                                result.ceil_char_boundary(result.len() - (max_chars / 2));
-                            let head = &result[..head_end];
-                            let tail = &result[tail_start..];
-                            let omitted = result.len() - (head.len() + tail.len());
-                            format!(
-                                "{}\n\n... [{} bytes omitted by context truncator] ...\n\n{}",
-                                head, omitted, tail
-                            )
-                        } else {
-                            result.clone()
-                        };
-
-                        self.global_messages.push(json!({
-                            "role":         "tool",
-                            "tool_call_id": call.id,
-                            "content":      content,
-                        }));
-                    }
-
-                    // Append any tool-loaded images as a multimodal user message AFTER all tool responses
-                    // so OpenAI Chat Completions tool_call_id ordering invariants are preserved.
-                    if !pending_images.is_empty() {
-                        let names: Vec<&str> =
-                            pending_images.iter().map(|(p, _)| p.as_str()).collect();
-                        let mut parts = vec![json!({
-                            "type": "text",
-                            "text": format!("[Attached image(s) from tool output: {}]", names.join(", "))
-                        })];
-                        for (_, data_url) in pending_images {
-                            parts.push(json!({
-                                "type": "image_url",
-                                "image_url": { "url": data_url }
-                            }));
-                        }
-                        self.global_messages.push(json!({
-                            "role": "user",
-                            "content": parts
-                        }));
-                    }
-                    // Self-Correction & Planning Reflection logic
-                    // Only run reflection if enabled and an error actually occurred, avoiding 2x inference tax on successful steps
-                    let sp_path = self.scratchpad_path();
-                    let scratchpad_exists = sp_path.exists();
-                    let is_error_reflection = !step_failures.is_empty();
-                    if self.enable_reflection && scratchpad_exists && is_error_reflection {
-                        // 1. Send warning/status to the user
-                        if let Some(ref tx) = stream_tx {
-                            let status_msg = if is_error_reflection {
-                                format!(
-                                    "    [Self-Correction] Failure detected in '{}'. Reflecting...",
-                                    style(&step_failures[0].0).cyan()
-                                )
-                            } else {
-                                format!(
-                                    "    [Planning] Step {} completed. Updating planning logs...",
-                                    step
-                                )
-                            };
-                            let _ = tx.send(format!("\x1b[T{}", status_msg));
-                        }
-
-                        // 2. Build the user prompt for reflection
-                        let user_content = if is_error_reflection {
-                            let mut failures_str = String::new();
-                            for (tool_name, error_msg) in &step_failures {
-                                failures_str.push_str(&format!(
-                                    "Tool '{}' failed with error:\n{}\n\n",
-                                    tool_name, error_msg
-                                ));
-                            }
-                            format!(
-                                "Here are the failures that just occurred:\n{}\nPlease reflect on these and output the JSON correction plan.",
-                                failures_str
-                            )
-                        } else {
-                            "Analyze the tools run and their results in this step. Reflect on progress and output the JSON planning/correction plan to guide the next steps.".to_string()
-                        };
-
-                        let reflection_system_prompt = "You are an autonomous AI agent's internal Self-Correction & Planning system. \
-                            Analyze the progress of the turn and formulate/update the plan. \
-                            Analyze in terms of the following principles:\n\
-                            1. Current State: What is the current state of files, progress, and errors?\n\
-                            2. Target State: What is the final target condition to resolve the goal?\n\
-                            3. Strategy & Gap: How does the strategy close the gap between current and target state?\n\n\
-                            Important Tips for Strategies:\n\
-                            - Never perform recursive directory searches on binary/build directories (like 'target/', '.git/', or 'node_modules/'). Always restrict grep/find commands to specific directories (e.g. 'src/', 'tests/').\n\
-                            - Double check path names and tool arguments before calling tools.\n\n\
-                            Output ONLY a JSON object in the following format, with no conversational text or preamble:\n\
-                            {\n\
-                              \"current_state\": \"1-sentence summary of current state and progress/failures\",\n\
-                              \"target_state\": \"1-sentence summary of the target state\",\n\
-                              \"strategy_to_close_gap\": \"1-sentence plan to close the gap\",\n\
-                              \"next_steps\": [\"Step 1 description\", \"Step 2 description\"]\n\
-                            }";
-
-                        let mut reflection_messages = self.global_messages.clone();
-                        reflection_messages.push(json!({
-                            "role": "user",
-                            "content": user_content
-                        }));
-
-                        // Call model without tools
-                        if let Ok(model_response) = self
-                            .model
-                            .call(
-                                reflection_system_prompt,
-                                &reflection_messages,
-                                vec![], // No tools for reflection
-                                None,
-                            )
-                            .await
-                        {
-                            if let ModelResponse::EndTurn(ref reflection_text) = model_response {
-                                if let Ok(parsed) =
-                                    serde_json::from_str::<Value>(reflection_text.trim())
-                                {
-                                    let current_state =
-                                        parsed["current_state"].as_str().unwrap_or("");
-                                    let target_state =
-                                        parsed["target_state"].as_str().unwrap_or("");
-                                    let strategy_to_close_gap =
-                                        parsed["strategy_to_close_gap"].as_str().unwrap_or("");
-                                    let next_steps = parsed["next_steps"].as_array();
-
-                                    if let Some(ref tx) = stream_tx {
-                                        let trace_header = format!(
-                                            "  {} {}",
-                                            style("▼").purple().bold(),
-                                            style("Thinking Process (Self-Correction & Planning)")
-                                                .purple()
-                                                .dimmed()
-                                        );
-                                        let _ = tx.send(format!("\x1b[T{}", trace_header));
-                                        let _ = tx.send(format!(
-                                            "\x1b[T    {} Current State: {}",
-                                            style("├─").purple().dimmed(),
-                                            style(current_state).color256(246)
-                                        ));
-                                        let _ = tx.send(format!(
-                                            "\x1b[T    {} Target State:  {}",
-                                            style("├─").purple().dimmed(),
-                                            style(target_state).color256(246)
-                                        ));
-                                        let _ = tx.send(format!(
-                                            "\x1b[T    {} Gap/Strategy:  {}",
-                                            style("├─").purple().dimmed(),
-                                            style(strategy_to_close_gap).color256(246)
-                                        ));
-                                        if let Some(steps) = next_steps {
-                                            let steps_str: Vec<String> = steps
-                                                .iter()
-                                                .map(|s| format!("'{}'", s.as_str().unwrap_or("")))
-                                                .collect();
-                                            let _ = tx.send(format!(
-                                                "\x1b[T    {} Next Steps:   [{}]",
-                                                style("└─").purple().dimmed(),
-                                                style(steps_str.join(", ")).color256(246)
-                                            ));
-                                        }
-                                        let _ = tx.send("\x1b[T".to_string());
-                                    }
-
-                                    let mut next_steps_md = String::new();
-                                    if let Some(steps) = next_steps {
-                                        for s in steps {
-                                            next_steps_md.push_str(&format!(
-                                                "  - {}\n",
-                                                s.as_str().unwrap_or("")
-                                            ));
-                                        }
-                                    }
-                                    let reflection_section = format!(
-                                        "\n## Latest Planning & Correction Reflection\n\
-                                         - **Current State**: {}\n\
-                                         - **Target State**: {}\n\
-                                         - **Strategy to Close Gap**: {}\n\
-                                         - **Proposed Next Steps**:\n{}\n",
-                                        current_state,
-                                        target_state,
-                                        strategy_to_close_gap,
-                                        next_steps_md
-                                    );
-
-                                    let clean_scratchpad = format!(
-                                        "# Helix Scratchpad & Planning Log\n\n\
-                                         **Current Goal**: {}\n\n\
-                                         {}\n",
-                                        input, reflection_section
-                                    );
-                                    let _ =
-                                        std::fs::write(self.scratchpad_path(), clean_scratchpad);
-
-                                    let guidance_msg = format!(
-                                        "[System Note - Self-Correction Strategy]:\nCurrent State: {}\nTarget State: {}\nStrategy: {}\nFollow this strategy to close the gap.",
-                                        current_state, target_state, strategy_to_close_gap
-                                    );
-                                    self.global_messages.push(json!({
-                                        "role": "user",
-                                        "content": guidance_msg
-                                    }));
-                                } else {
-                                    if let Some(ref tx) = stream_tx {
-                                        let trace_header = format!(
-                                            "  {} {}",
-                                            style("▼").purple().bold(),
-                                            style("Thinking Process (Raw Trace)").purple().dimmed()
-                                        );
-                                        let _ = tx.send(format!("\x1b[T{}", trace_header));
-                                        for line in reflection_text.trim().lines() {
-                                            let _ = tx.send(format!(
-                                                "\x1b[T    {} {}",
-                                                style("│").purple().dimmed(),
-                                                style(line).color256(246)
-                                            ));
-                                        }
-                                        let _ = tx.send("\x1b[T".to_string());
-                                    }
-
-                                    let clean_scratchpad = format!(
-                                        "# Helix Scratchpad & Planning Log\n\n\
-                                         **Current Goal**: {}\n\n\
-                                         ## Latest Self-Correction Reflection\n\
-                                         {}\n",
-                                        input,
-                                        reflection_text.trim()
-                                    );
-                                    let _ =
-                                        std::fs::write(self.scratchpad_path(), clean_scratchpad);
-
-                                    let guidance_msg = format!(
-                                        "[System Note - Self-Correction Strategy]:\n{}",
-                                        reflection_text.trim()
-                                    );
-                                    self.global_messages.push(json!({
-                                        "role": "user",
-                                        "content": guidance_msg
-                                    }));
-                                }
-                            }
-                        }
-                    }
+                    _ => {}
                 }
+                let content = shorten_result(text);
+                tracing::debug!(tool = %call.name, result = %content, "Tool result");
+                self.session.append(json!({
+                    "event": "tool_result",
+                    "tool": call.name,
+                    "tool_call_id": call.id,
+                    "status": format!("{:?}", outcome.status).to_lowercase(),
+                    "result": &content,
+                }))?;
+                self.global_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": content,
+                }));
+            }
 
-                ModelResponse::ParseError { .. } => {
-                    unreachable!("Healer should have resolved this")
+            if let Some(reason) = denied {
+                if let Some(ref tx) = stream_tx {
+                    let _ = tx.send("\x03".to_string());
                 }
+                anyhow::bail!("{reason}");
+            }
+
+            // Images go into a user message after all tool results, as the API requires.
+            if !images.is_empty() {
+                let names: Vec<&str> = images.iter().map(|(p, _)| p.as_str()).collect();
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": format!("[Attached image(s) from tool output: {}]", names.join(", "))
+                })];
+                for (_, data_url) in images {
+                    parts.push(json!({ "type": "image_url", "image_url": { "url": data_url } }));
+                }
+                self.global_messages
+                    .push(json!({ "role": "user", "content": parts, "_note": true }));
+            }
+
+            if self.enable_reflection && !failures.is_empty() {
+                self.reflect(&failures, &stream_tx).await;
             }
         }
 
@@ -1346,6 +1344,162 @@ impl Engine {
             self.max_iterations
         )
     }
+
+    /// Note what the calls of one step changed and add compiler errors to their results.
+    async fn record_changes(&mut self, results: &mut [(ToolCall, ToolOutcome)]) {
+        let mut changed = Vec::new();
+        let mut last_edit = None;
+        for (i, (call, outcome)) in results.iter().enumerate() {
+            self.last_turn.verification.observe(call, outcome);
+            if outcome.status != ToolStatus::Ok {
+                continue;
+            }
+            match call.name.as_str() {
+                "write_file" | "str_replace" => {
+                    changed.push(call.args["path"].as_str().unwrap_or("").to_string());
+                    last_edit = Some(i);
+                }
+                "swarm" => {
+                    let merged = self.scope.delegated().changed;
+                    self.scope.delegate(|d| d.changed.clear());
+                    if !merged.is_empty() {
+                        changed.extend(merged);
+                        last_edit = Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(last_edit) = last_edit else { return };
+        // A check that ran in the same step, after the edits, still counts.
+        let checked_since = results[last_edit + 1..]
+            .iter()
+            .any(|(c, _)| c.name == "bash");
+        for path in &changed {
+            let before = self.last_turn.verification;
+            self.last_turn.note_change(path);
+            if checked_since {
+                self.last_turn.verification = before;
+            }
+        }
+        if checked_since {
+            return;
+        }
+        let Some(verifier) = &mut self.verifier else {
+            return;
+        };
+        let scope = Arc::clone(&self.scope);
+        let Some(check) = scope.clone().run(verifier.after_edits(&changed)).await else {
+            return;
+        };
+        if check.passed {
+            // Parsing proves little; compiling counts as a build.
+            if matches!(check.command.as_str(), "cargo check" | "go vet" | "tsc") {
+                self.last_turn.verification.checked(true, CheckKind::Build);
+            }
+            scope.line(&format!(
+                "  {} {}",
+                style("✔").green(),
+                style(&check.command).color256(243)
+            ));
+            return;
+        }
+        self.last_turn.verification.checked(false, CheckKind::Build);
+        scope.line(&format!(
+            "  {} {} found problems",
+            style("✘").red(),
+            check.command
+        ));
+        results[last_edit].1.text.push_str(&format!(
+            "\n\n[{} reports problems after this step. Fix them, unless you are in the middle of a larger change.]\n{}",
+            check.command, check.output
+        ));
+    }
+
+    /// Run the project's tests if code changed since they last passed. Returns what to tell the
+    /// model if they fail.
+    async fn test_changes(
+        &mut self,
+        stream_tx: &Option<UnboundedSender<String>>,
+    ) -> Option<String> {
+        let state = self.last_turn.verification;
+        let verifier = self.verifier.as_ref()?;
+        if !state.edited
+            || (state.tested && state.last_check == Some(true))
+            || !(self.run_tests || verifier.is_configured())
+        {
+            return None;
+        }
+        let command = verifier.test_command(&self.last_turn.changed)?;
+        if let Some(tx) = stream_tx {
+            let _ = tx.send("\x02".to_string());
+            let _ = tx.send(format!("\x1b[SRunning {command}"));
+        }
+        let result = verifier.run_tests(&self.last_turn.changed).await?;
+        self.last_turn
+            .verification
+            .checked(result.passed, CheckKind::Test);
+        let mark = if result.passed {
+            style("✔ passed").green()
+        } else {
+            style("✘ failed").red()
+        };
+        self.scope.line(&format!("\n  {mark}: {command}"));
+        (!result.passed).then(|| {
+            format!(
+                "Helix ran the project's tests after your changes and they fail.\n$ {command}\n{}\n\nFix the cause, not the tests. If the failure is not related to your change, leave it and say so in your final answer.",
+                result.output
+            )
+        })
+    }
+
+    /// Run the project's tests now, for `/verify`.
+    pub async fn verify_now(&mut self) -> Result<verify::CheckResult> {
+        let changed = self.last_turn.changed.clone();
+        let verifier = self.verifier.as_mut().context("Checks are not available")?;
+        verifier.begin_turn().await;
+        let command = verifier
+            .test_command(&changed)
+            .or_else(|| verifier.any_test_command());
+        let command = command.context(
+            "No tests found. Set a command in config.toml:\n    [verify]\n    command = \"make check\"",
+        )?;
+        let result = verifier
+            .run(&command)
+            .await
+            .with_context(|| format!("'{command}' could not run or found no tests"))?;
+        self.last_turn
+            .verification
+            .checked(result.passed, CheckKind::Test);
+        Ok(result)
+    }
+
+    /// Snapshot the workspace before the first call of a turn that may change it.
+    fn begin_checkpoint(&mut self, calls: &[ToolCall], input: &str) {
+        let may_change = calls.iter().any(|call| {
+            self.tools
+                .get(&call.name)
+                .is_some_and(|t| t.requires_confirmation())
+        });
+        if may_change && let Some(checkpoints) = self.checkpoints.as_mut() {
+            let label = crate::tools::output::preview(input, 60);
+            if let Err(e) = checkpoints.begin(&label) {
+                tracing::warn!("Could not take a snapshot for /undo: {e}");
+            }
+        }
+    }
+}
+
+fn shorten_result(text: String) -> String {
+    if text.len() <= MAX_RESULT_CHARS {
+        return text;
+    }
+    let head = &text[..text.floor_char_boundary(MAX_RESULT_CHARS / 2)];
+    let tail = &text[text.ceil_char_boundary(text.len() - MAX_RESULT_CHARS / 2)..];
+    format!(
+        "{head}\n\n... [{} bytes omitted by context truncator] ...\n\n{tail}",
+        text.len() - head.len() - tail.len()
+    )
 }
 
 #[cfg(test)]
@@ -1379,31 +1533,32 @@ mod tests {
     }
 
     #[test]
-    fn test_scratchpad_path_format() {
-        let tools = ToolRegistry::new();
-        let session = crate::core::persistence::Session::new(Some("test_session_12345")).unwrap();
-        let budget = crate::core::context::ContextBudget::new(4096, "system prompt", &[], 2048);
-        let context = ContextManager::new(budget);
-        let model = Box::new(crate::model::OpenAiCompatibleAdapter::new(
-            crate::config::AppConfig::default(),
-        ));
-        let dynamic_registry = Arc::new(std::sync::Mutex::new(
-            crate::tools::DynamicRegistryState::default(),
-        ));
-        let engine = Engine::new(
-            model,
-            context,
-            tools,
-            session,
-            std::collections::HashMap::new(),
-            dynamic_registry,
+    fn test_verification_tracks_the_last_change() {
+        let mut v = Verification::default();
+        let mut run = |name: &str, args: Value, text: &str| {
+            let call = ToolCall {
+                id: "1".into(),
+                name: name.into(),
+                args,
+            };
+            let outcome = ToolOutcome {
+                status: ToolStatus::Ok,
+                text: text.into(),
+            };
+            v.observe(&call, &outcome);
+            v.label()
+        };
+        let edit = || json!({"path": "src/a.rs"});
+        let test = || json!({"cmd": "cargo test"});
+        assert_eq!(run("write_file", json!({"path": "a.md"}), ""), "not_needed");
+        assert_eq!(run("write_file", edit(), ""), "unverified");
+        assert_eq!(
+            run("bash", json!({"cmd": "ls"}), "exit_code=0\n"),
+            "unverified"
         );
-
-        let path = engine.scratchpad_path();
-        assert!(
-            path.to_string_lossy()
-                .contains("helix_scratchpad_test_session_12345.md")
-        );
+        assert_eq!(run("bash", test(), "exit_code=101\n"), "failed");
+        assert_eq!(run("bash", test(), "exit_code=0\n"), "passed");
+        assert_eq!(run("str_replace", edit(), ""), "unverified");
     }
 
     #[test]
@@ -1453,5 +1608,120 @@ mod tests {
         assert_eq!(parsed.2, 42);
         assert_eq!(parsed.3, "data:image/png;base64,AAAA");
         assert!(parse_image_attachment("plain text output").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mixed_batch_parallel_dispatch_preserves_order() {
+        use crate::tools::Tool;
+        use async_trait::async_trait;
+        use std::time::{Duration, Instant};
+
+        struct SlowReadTool {
+            name: &'static str,
+            delay_ms: u64,
+        }
+
+        #[async_trait]
+        impl Tool for SlowReadTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                "slow read"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            async fn call(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                Ok(format!("ok:{}", self.name))
+            }
+        }
+
+        struct ConfirmTool;
+
+        #[async_trait]
+        impl Tool for ConfirmTool {
+            fn name(&self) -> &str {
+                "confirm_op"
+            }
+            fn description(&self) -> &str {
+                "confirm op"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({"type": "object"})
+            }
+            fn requires_confirmation(&self) -> bool {
+                true
+            }
+            async fn call(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                Ok("ok:confirm_op".to_string())
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowReadTool {
+            name: "read_a",
+            delay_ms: 120,
+        });
+        reg.register(ConfirmTool);
+        reg.register(SlowReadTool {
+            name: "read_c",
+            delay_ms: 120,
+        });
+
+        let model = Box::new(crate::model::OpenAiCompatibleAdapter::new(
+            crate::config::AppConfig::default(),
+        ));
+        let session = crate::core::persistence::Session::new(None).unwrap();
+        let budget = crate::core::context::ContextBudget::new(4096, "sys", &[], 512);
+        let dynamic_registry = Arc::new(std::sync::Mutex::new(
+            crate::tools::DynamicRegistryState::default(),
+        ));
+        let mut engine = Engine::new(
+            model,
+            ContextManager::new(budget),
+            reg,
+            session,
+            std::collections::HashMap::new(),
+            dynamic_registry,
+        );
+
+        let calls = vec![
+            ToolCall {
+                id: "1".into(),
+                name: "read_a".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                id: "2".into(),
+                name: "confirm_op".into(),
+                args: json!({}),
+            },
+            ToolCall {
+                id: "3".into(),
+                name: "read_c".into(),
+                args: json!({}),
+            },
+        ];
+
+        crate::cli::helpers::set_auto_approve(true);
+        let start = Instant::now();
+        let results = engine.dispatch_tools(calls, None).await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].0.id, "1");
+        assert_eq!(results[0].1.text, "ok:read_a");
+        assert_eq!(results[1].0.id, "2");
+        assert_eq!(results[1].1.text, "ok:confirm_op");
+        assert_eq!(results[2].0.id, "3");
+        assert_eq!(results[2].1.text, "ok:read_c");
+        // read_a (120ms) and read_c (120ms) must run concurrently (< 210ms total)
+        assert!(
+            elapsed < Duration::from_millis(210),
+            "expected concurrent execution of read-only tools, took {:?}",
+            elapsed
+        );
     }
 }

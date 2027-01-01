@@ -1,186 +1,74 @@
-# OpenTelemetry Tracing & Fine-Tuning Telemetry
+# Tracing
 
-Helix features a native, asynchronous OpenTelemetry (OTel) telemetry subsystem backed by [Pydantic Logfire](https://pydantic.dev/logfire). Designed specifically for autonomous agent harnesses, Helix structures telemetry not merely for application monitoring, but to **record complete, high-fidelity agent reasoning trajectories that can directly serve as training datasets for fine-tuning small models (1B–8B parameters)**.
+Helix can send OpenTelemetry traces to [Pydantic Logfire](https://pydantic.dev/logfire), a hosted service.
 
----
+> [!WARNING]
+> Tracing is off by default. When it is on, your prompts, the answers, tool arguments and tool output (up to 2,048 characters per call) leave your machine. Known credential formats are masked. Source code and personal data are not. Leave it off for confidential work.
 
-## 🚀 Quick Start: How to Enable Telemetry
+To keep a record on your machine instead, use `helix run --output-trajectory FILE`.
 
-You can enable and configure Logfire telemetry through four convenient methods:
+## Turning it on
 
-### Method 1: From the Interactive REPL (Recommended)
-While inside a Helix chat session, manage telemetry live:
-```text
-/telemetry on
-```
-* If a Logfire write token is already saved, telemetry activates immediately.
-* If no token is found, Helix prompts: `Enter your Logfire token: ` and saves it to your config file automatically.
-* Verify your connection status at any time with:
-```text
-/telemetry status
-```
+You need a write token from your Logfire project settings.
 
-### Method 2: Interactive Setup Wizard (`helix config`)
-Run the configuration wizard from your terminal:
-```bash
-helix config
-```
-1. Select option **`Configure Logfire telemetry`**.
-2. Choose **`Toggle telemetry (currently: Disabled)`**.
-3. When prompted, enter your Logfire write token (obtained from your Logfire dashboard under **Project Settings -> Write Tokens**).
-4. The wizard verifies and persists your token and enables telemetry across all future sessions.
+- **In Helix**: `/telemetry on` asks for the token and saves it.
+- **Setup**: run `helix config` and choose `Configure Logfire telemetry`.
+- **Configuration file**:
+  ```toml
+  enable_telemetry = true
+  logfire_token = "pylf_v1_us_..."
+  ```
+- **For one run**: set `LOGFIRE_TOKEN` and pass `--trace`, for example `helix run "..." --yes --trace`.
 
-### Method 3: Persistent Config File (`config.toml`)
-Add the following fields directly to your configuration file (located at `~/.config/helix/config.toml` on Linux, `~/Library/Preferences/com.helix.helix/config.toml` on macOS):
-```toml
-enable_telemetry = true
-logfire_token = "pylf_v1_us_your_write_token_here"
-```
+| Command | Description |
+|---|---|
+| `/telemetry status` | Show whether tracing is on, and where traces go |
+| `/telemetry on` | Turn tracing on |
+| `/telemetry off` | Turn tracing off and keep the token |
+| `/telemetry token <token>` | Save another token |
 
-### Method 4: Environment Variable & Headless Runs
-For headless runs, CI pipelines, or benchmark evaluations, pass your token via environment variable without saving it to disk:
-```bash
-export LOGFIRE_TOKEN="pylf_v1_us_your_write_token_here"
-```
-Or enable tracing per command with the `--trace` CLI flag:
-```bash
-# Headless run with tracing enabled
-helix run "Explain the architecture of this repo" --yes --trace
+## Recorded fields
 
-# Interactive REPL with tracing forced on
-helix --trace
-```
+### `run_turn`: one turn
+- `session_id`: ID of the chat (`YYYYMMDD_HHMMSS_<process id>`).
+- `turn`: Number of the turn, starting at 0.
+- `input`: Your request.
+- `output`: The answer.
+- `model` & `provider`: The model and provider used.
+- `dataset.is_training_signal`: Always `true`, for filtering.
+- `dataset.quality_tier`: `high`, `medium` or `low`:
+  - `high`: Score of 0.8 or more: few steps, no repaired calls, code changes tested.
+  - `medium`: Score from 0.5 to 0.8. Untested code changes are never rated higher.
+  - `low`: The turn failed, the last check after a code change failed, or the score is below 0.5.
+- `dataset.tools_used`: Comma-separated list of unique tools called (e.g. `"read_file,bash"`).
+- `dataset.has_healer_retries`: Whether a malformed tool call had to be repaired.
+- `dataset.healer_retry_count`: Number of repair attempts.
+- `turn_quality`: The score behind the tier, from 0 to 1.
+- `dataset.verification`: `not_needed`, `unverified`, `passed` or `failed`.
 
----
+### `tool_call`: one tool call
+- `tool.name`: Name of the executed tool (e.g. `read_file`, `bash`, `web_search`).
+- `tool.id`: Correlation ID of the tool call.
+- `tool.args`: The arguments as JSON.
+- `tool.output`: The output, shortened to 2,048 characters.
+- `tool.error`: The error, if the call failed.
+- `tool.success`: Whether the call succeeded.
+- `dataset.is_training_signal`: Always `true`, for filtering.
 
-## 1. Subsystem Architecture
+### `call`: one model call
+- `gen_ai.system`: Provider identifier (e.g. `Custom (OpenAI-compatible)`, `Ollama`).
+- `gen_ai.request.model`: Target model name.
+- `gen_ai.usage.input_tokens`: Prompt token count.
+- `gen_ai.usage.output_tokens`: Completion token count.
+- `gen_ai.usage.total_tokens`: Total token count.
+- `response_type`: Type of model response (`tool_calls(N)`, `end_turn`, `markdown_tool_call`).
+- `dataset.is_training_signal`: Always `true`, for filtering.
 
-The telemetry pipeline is built entirely on asynchronous Tokio channels to ensure that tracing never blocks user interactions, terminal streaming, or agent reasoning loops:
+The quality tier comes from simple rules and does not say whether an answer was correct.
 
-```mermaid
-graph TD
-    subgraph Tracing Subscriber Layer
-        Turn[core::engine::run_turn] -->|Span: run_turn| OTelLayer[tracing_opentelemetry::layer]
-        Step[core::engine::Agent step] -->|Span: Agent step| OTelLayer
-        Tools[core::engine::dispatch_tools] -->|Span: tool_call| OTelLayer
-        Model[model::ModelAdapter::call] -->|Span: call| OTelLayer
-    end
+## Queries
 
-    subgraph Target Noise Filter
-        OTelLayer -->|Call-site EnvFilter| Filter{Filter Match?}
-        Filter -->|tokenizers, hyper, reqwest, h2, mio| Drop[Dropped at call-site: 0 CPU / 0 alloc]
-        Filter -->|helix=info, ruvector_sona=info| Processor[core::telemetry::DynamicSpanProcessor]
-    end
-
-    subgraph Background Export Pipeline
-        Processor -->|mpsc::unbounded_channel Box SpanData| ExporterTask[Tokio Exporter Task]
-        ExporterTask -->|Batch 64 spans or 500ms tick| LogfireExporter[logfire::span_exporter]
-        LogfireExporter -->|HTTP POST OTLP/JSON| LogfireCloud[Logfire API Endpoint]
-    end
-
-    subgraph Graceful Flush & Shutdown
-        CLI[cli::run / cli::repl::exit_gracefully] -->|Flush / Shutdown oneshot| ExporterTask
-        ExporterTask -->|Drain queue & flush HTTP| CLI
-    end
-```
-
-### Key Architectural Characteristics
-1. **Dynamic Toggling**: Telemetry can be enabled, disabled, or configured with an API token at runtime without corrupting subscriber IDs or requiring application restarts.
-2. **Channel Decoupling**: Tracing spans are boxed (`Box<SpanData>`) and dispatched over an asynchronous Tokio unbounded channel (`mpsc::unbounded_channel`). Model execution and CLI rendering continue without I/O pauses.
-3. **Synchronized Flush & Shutdown**: Short-lived commands (e.g. `helix run "..." --trace`) use `telemetry.flush().await` and `telemetry.shutdown().await` with `tokio::sync::oneshot` channels to ensure all spans reach Logfire before process termination.
-4. **Endpoint Resolution**: Automatically detects and routes telemetry to regional endpoints (US, EU, Staging) by parsing the embedded token prefix (e.g., `pylf_v1_us_...` vs `pylf_v1_eu_...`).
-
----
-
-## 2. Signal-to-Noise Ratio (SNR) Optimization
-
-When autonomous agents run local models or ONNX neural embedders, low-level dependencies emit thousands of character-level micro-spans. In naive configurations, over **97%** of captured spans are pure noise:
-
-### Raw Trace Breakdown (Before vs. After Optimization)
-
-| Trace Span Category | Spans per Turn (Before) | Spans per Turn (After) | Status & Impact |
-| :--- | :--- | :--- | :--- |
-| **`tokenizers` character spans** | **120+ spans (~80%)** | **0 spans (0%)** | **Filtered**: Character normalizations, BPE byte alignments (`Replacing char 'x'`, `Total bytes to remove: 0`). |
-| **`hyper` / `reqwest` / `mio`** | **~25 spans (~17%)** | **0 spans (0%)** | **Filtered**: Socket polling, TCP handshakes, HTTP connection pool checkouts. |
-| **`run_turn` (Root Trajectory)** | 1 span | 1 span | **Signal**: Turn input, final output, latency, session ID, quality score. |
-| **`call` (LLM Generation)** | 2 spans | 2 spans | **Signal**: Token usage (`input`, `output`, `total`), provider, model. |
-| **`tool_call` (Action / Observation)** | 1 span | 1 span | **Signal**: Tool name, arguments, observation output, success boolean, errors. |
-| **`Agent step` (Loop Transition)** | 2 spans | 2 spans | **Signal**: Reasoning iteration boundaries. |
-| **Total Trace Volume** | **~150+ spans** | **7 spans** | **>95% reduction in trace payload, >85% pure training signal** |
-
-### Call-Site Filter Implementation
-In `src/core/telemetry.rs`, the OpenTelemetry layer is wrapped with an explicit `EnvFilter` applied at the subscriber level:
-
-```rust
-let otel_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-    EnvFilter::new(
-        "helix=info,ruvector_sona=info,tokenizers=off,hyper=off,hyper_util=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn",
-    )
-});
-let otel_layer = tracing_opentelemetry::layer()
-    .with_tracer(otel_tracer)
-    .with_filter(otel_filter);
-```
-
-Because `tracing` uses call-site caching with atomic integer checks, silenced spans from `tokenizers` and `hyper` incur near-zero CPU overhead and zero heap allocations.
-
----
-
-## 3. Dataset Schema for Small Model Fine-Tuning (SFT / DPO)
-
-Fine-tuning small language models (1B to 8B parameters, such as Qwen-2.5, Llama-3, or Gemma-2) on agentic workflows requires clean trajectory data consisting of:
-1. **User Goal / Instructions**
-2. **Model Thought / Action Choice**
-3. **Structured Tool Invocations**
-4. **Environment Observations**
-5. **Quality Labels (for Direct Preference Optimization / RLHF)**
-
-Helix instruments these fields directly onto OpenTelemetry spans:
-
-### Span Attributes
-
-#### 1. `run_turn` (Root Conversation Turn)
-* `session_id`: Unique identifier for the chat session (`YYYYMMDD_HHMMSS`).
-* `turn`: Zero-indexed integer turn number within the session.
-* `input`: The exact user query or instruction.
-* `output`: The final assistant text response.
-* `model` & `provider`: The LLM used to execute the turn.
-* `dataset.is_training_signal`: Boolean (`true`) for filtering queries.
-* `dataset.quality_tier`: Categorical rating (`"high"` | `"medium"` | `"low"`):
-  - `"high"`: SONA quality reward $\ge 0.8$ or successful turn with zero healer retries.
-  - `"medium"`: Succeeded with minor retries or quality $0.5 \le q < 0.8$.
-  - `"low"`: Tool execution failure, unresolvable syntax errors, or $q < 0.5$.
-* `dataset.tools_used`: Comma-separated list of unique tools called (e.g. `"read_file,bash"`).
-* `dataset.has_healer_retries`: Boolean flag indicating if self-healing was triggered.
-* `dataset.healer_retry_count`: Total count of schema repair iterations.
-* `sona_quality`: Float representation of the neural trajectory reward (0.0 to 1.0).
-
-#### 2. `tool_call` (Environment Action & Observation)
-* `tool.name`: Name of the executed tool (e.g. `read_file`, `bash`, `web_search`).
-* `tool.id`: Correlation ID of the tool call.
-* `tool.args`: Complete JSON arguments supplied by the model.
-* `tool.output`: Execution output/observation returned by the sandbox (truncated to 2,048 chars for training safety).
-* `tool.error`: Detailed error message if the tool failed.
-* `tool.success`: Boolean indicating whether the tool completed without errors.
-* `dataset.is_training_signal`: Boolean (`true`).
-
-#### 3. `call` (Model Generation Step)
-* `gen_ai.system`: Provider identifier (e.g. `Custom (OpenAI-compatible)`, `Ollama`).
-* `gen_ai.request.model`: Target model name.
-* `gen_ai.usage.input_tokens`: Prompt token count.
-* `gen_ai.usage.output_tokens`: Completion token count.
-* `gen_ai.usage.total_tokens`: Total token count.
-* `response_type`: Type of model response (`tool_calls(N)`, `end_turn`, `markdown_tool_call`).
-* `dataset.is_training_signal`: Boolean (`true`).
-
----
-
-## 4. Extracting Datasets via Logfire MCP
-
-Helix can be connected directly to Logfire's Model Context Protocol (MCP) endpoint (`https://logfire-us.pydantic.dev/mcp`) to inspect live traces and extract fine-tuning datasets using DataFusion SQL.
-
-### Example 1: Supervised Fine-Tuning (SFT) Extraction
-Extract high-quality turns and tool executions formatted for instruction-tuning:
+Logfire can be queried with SQL. This lists the turns with a high tier:
 
 ```sql
 SELECT
@@ -197,62 +85,14 @@ WHERE span_name = 'run_turn'
 ORDER BY start_timestamp DESC;
 ```
 
-### Example 2: Direct Preference Optimization (DPO) Pair Extraction
-Extract `chosen` vs `rejected` trajectory pairs for alignment:
+## Using traces as training data
 
-```sql
-SELECT
-    attributes->>'input' as prompt,
-    attributes->>'output' as completion,
-    attributes->>'dataset.quality_tier' as preference_label,
-    attributes->>'sona_quality' as reward_score,
-    attributes->>'dataset.healer_retry_count' as retries
-FROM records
-WHERE span_name = 'run_turn'
-  AND attributes->>'dataset.is_training_signal' = 'true'
-  AND attributes->>'dataset.quality_tier' IN ('high', 'low')
-ORDER BY start_timestamp DESC;
-```
+- Check the terms of your model provider before you train on its output.
+- Traces do not contain preference pairs. For DPO, run the same task several times and pair the results yourself.
+- Long outputs are shortened. `--output-trajectory` saves the full conversation.
 
----
+## Implementation
 
-## 5. Memory Embedding Cache Optimization
+Spans go through a channel to a background task that sends them in batches, so turns do not wait for the network (`src/core/telemetry.rs`). The region is read from the token. `helix run` sends the remaining spans before it exits.
 
-During semantic context retrieval, Helix computes 384-dimensional dense vector embeddings using `fastembed-rs` and the offline ONNX model `bge-small-en-v1.5`.
-
-* **Bottleneck Identified via Telemetry**: `embed_text` was previously invoked twice per turn (once in `run_turn` for SONA trajectory setup and once inside `HelixMemoryEngine::search`), taking ~1.5s per invocation.
-* **In-Memory Cache**: `HelixMemoryEngine` incorporates an internal embedding cache (`HashMap<String, Vec<f32>>` bounded to 512 entries).
-* **Performance Gain**: Identical query texts hit the in-memory cache in **0.001 ms**, cutting turn startup latency by **~1.5 seconds**.
-
----
-
-## 6. CLI Commands & Configuration
-
-### REPL Telemetry Commands
-Manage telemetry directly from the interactive REPL:
-
-```text
-/telemetry status           - Display current telemetry status, endpoint, and token preview
-/telemetry on               - Enable Logfire telemetry (prompts for write token if not set)
-/telemetry off              - Disable telemetry (preserves saved token in config)
-/telemetry token <token>    - Update and persist a new Logfire write token
-```
-
-### Persistent Configuration (`~/.config/helix/config.toml`)
-Telemetry settings persist across sessions in the user configuration file:
-
-```toml
-telemetry_enabled = true
-logfire_token = "pylf_v1_us_your_write_token_here"
-```
-
-### Environment Variables
-* `LOGFIRE_TOKEN`: Set the Logfire write token via environment variable without writing to disk.
-* `RUST_LOG`: Override default logging levels (e.g., `RUST_LOG=helix=debug`).
-
-### Headless CLI Flag
-Capture traces during automated test runs or CI benchmark tasks:
-
-```bash
-helix run "Check the version in Cargo.toml and tell me" --yes --trace
-```
+Spans from HTTP and tokenizer libraries are left out. Setting `RUST_LOG` replaces this filter.
