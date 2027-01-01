@@ -13,6 +13,8 @@ This is the recommended approach for macOS and Linux systems. The script automat
 ```bash
 curl -fsSL https://raw.githubusercontent.com/poornachandra24/Helix/main/install.sh | sh
 ```
+
+On Intel Macs, memory is searched by keyword only, without the embedding model.
 > [!NOTE]
 > The precompiled Linux binary requires **GLIBC 2.35 or newer** (found in Ubuntu 22.04+, Debian 12+, Fedora 36+, etc.). If your system runs an older version of glibc, please use the **Docker** installation method below.
 

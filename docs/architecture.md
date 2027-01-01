@@ -153,7 +153,7 @@ All file-system tools (`read_file`, `read_image`, `write_file`, `str_replace`, `
 ## 4. Semantic Memory
 
 *   **Vector Engine (`turbovec`)**: A SQLite database (metadata, FTS5) and a 4-bit TurboQuant vector index store past turns and session summaries, scoped to the workspace.
-*   **Optional**: If the embedding model cannot be loaded, Helix runs without memory.
+*   **Optional**: If the embedding model cannot be loaded, memory is searched by keyword only. This is always so on Intel Macs, for which ONNX Runtime has no prebuilt library.
 
 See [memory_architecture.md](memory_architecture.md).
 

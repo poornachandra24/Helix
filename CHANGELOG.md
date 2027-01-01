@@ -4,11 +4,6 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ---
 
-## [Unreleased]
-
-### Documentation
-*   Describes how permissions treat paths, what worktrees do with files ignored by git, what `/undo` covers and how releases are published.
-
 ## [0.7.0](https://github.com/poornachandra24/Helix/compare/v0.6.0...v0.7.0) (2027-01-01)
 
 Helix is now described as what it is: an AI harness. You bring the model; Helix runs it on your machine, checks its work and keeps a record. This release adds swarms of parallel agents, verification, real permission rules and a new terminal interface.
@@ -34,6 +29,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   `/auto` switches approval prompts on and off; `/mcp` shows servers, tools and errors.
 *   Token usage per turn and session. `--output-trajectory` includes it together with the changed files and the test result.
 *   **Evals**: 28 coding tasks with hidden checks (`evals/`).
+*   **Downloads for Intel Macs**, which the documentation promised but releases lacked. Memory is searched by keyword there.
 
 ### Changed
 *   **Memory use at the prompt fell from 251 MB to 59 MB**, and Helix starts in 0.4 instead of 1.4 seconds. The embedding model is loaded only when needed and dropped after two idle minutes.
@@ -81,6 +77,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 
 ### Documentation
 *   The README says what sets Helix apart, what it lacks, and when another tool fits better.
+*   The security and architecture pages say how rules treat paths, what worktrees do with files ignored by git, and what `/undo` covers.
 *   Corrected claims that were wrong or exaggerated. Most important: `cargo install helix` installs an unrelated project, and traces are not ready-made DPO pairs.
 
 ### Tests and releases
