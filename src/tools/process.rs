@@ -18,7 +18,8 @@ const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 /// How long to wait for pipes held open by background children once the shell has exited.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
-/// Commands that are running now.
+/// Commands that are running now. Locked until a kill is done, so that a command missing from the
+/// list has really been stopped.
 static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 fn running() -> MutexGuard<'static, BTreeSet<u32>> {
@@ -28,20 +29,21 @@ fn running() -> MutexGuard<'static, BTreeSet<u32>> {
 /// Kill every running command. Cancelled tasks are cleaned up in the background, which the end of
 /// the process would cut short, so call this before exiting.
 pub fn kill_all() {
-    for pid in std::mem::take(&mut *running()) {
+    let mut running = running();
+    while let Some(pid) = running.pop_first() {
         kill_group(pid);
     }
 }
 
 fn kill_group(pid: u32) {
+    // A direct signal: starting a `kill` program could be cut short by the end of this process.
     #[cfg(unix)]
-    let _ = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -KILL -{pid}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
     #[cfg(windows)]
     let _ = std::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
@@ -61,10 +63,11 @@ impl GroupKiller {
 
     fn kill(&mut self) {
         // Not in the list: already killed, and the number may belong to another process by now.
-        if let Some(pid) = self.0.take()
-            && running().remove(&pid)
-        {
-            kill_group(pid);
+        if let Some(pid) = self.0.take() {
+            let mut running = running();
+            if running.remove(&pid) {
+                kill_group(pid);
+            }
         }
     }
 

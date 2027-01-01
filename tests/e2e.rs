@@ -523,23 +523,35 @@ fn wait_for(path: &Path, child: &mut Child) {
 #[test]
 fn cancelling_stops_running_commands() {
     let cmd = "touch started; sleep 6; touch orphan.txt";
-    let (ws, _model) = local(vec![call("bash", json!({"cmd": cmd}))], "");
-    let trajectory = ws.home.join("t.json");
-    let mut child = ws
-        .helix(&["--yes", "--output-trajectory", trajectory.to_str().unwrap()])
-        .spawn()
-        .unwrap();
-    wait_for(&ws.root.join("started"), &mut child);
-    let started = Instant::now();
-    let pid = child.id().to_string();
-    Command::new("kill").args(["-INT", &pid]).status().unwrap();
-    assert!(!child.wait().unwrap().success());
-    let stopped = started.elapsed();
-    assert!(stopped < Duration::from_secs(5), "took {stopped:?} to stop");
-    std::thread::sleep(Duration::from_millis(6_500) - stopped);
-    assert!(!ws.exists("orphan.txt"));
-    let t: Value = serde_json::from_slice(&std::fs::read(trajectory).unwrap()).unwrap();
-    assert_eq!(t["usage"]["input"], 100);
+    // Several at once: exiting before the command was killed would only show now and then.
+    let cancelled: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let (ws, model) = local(vec![call("bash", json!({"cmd": cmd}))], "");
+                let trajectory = ws.home.join("t.json");
+                let mut child = ws
+                    .helix(&["--yes", "--output-trajectory", trajectory.to_str().unwrap()])
+                    .spawn()
+                    .unwrap();
+                wait_for(&ws.root.join("started"), &mut child);
+                let started = Instant::now();
+                let pid = child.id().to_string();
+                Command::new("kill").args(["-INT", &pid]).status().unwrap();
+                assert!(!child.wait().unwrap().success());
+                let stopped = started.elapsed();
+                assert!(stopped < Duration::from_secs(5), "took {stopped:?} to stop");
+                let t: Value = serde_json::from_slice(&std::fs::read(trajectory).unwrap()).unwrap();
+                assert_eq!(t["usage"]["input"], 100);
+                (ws, model)
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|run| run.join().unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(6_500));
+    let left = cancelled.iter().filter(|(ws, _)| ws.exists("orphan.txt"));
+    assert_eq!(left.count(), 0, "commands kept running");
 }
 
 #[test]

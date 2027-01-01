@@ -62,7 +62,7 @@ landlock = "0.4"
 blas-src = { version = "0.10", features = ["accelerate"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["process", "termios"] }
 
 [profile.release]
 lto = "thin"
