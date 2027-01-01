@@ -1,17 +1,17 @@
 # Helix Documentation
 
-Welcome to the Helix developer documentation. This directory contains detailed architectural explanations, data flow diagrams, and sequence diagrams for the core subsystems of the Helix autonomous agent.
+Helix is an open AI harness: the software around a language model that gives it tools, limits what it can do, checks its work and records what happened. These pages explain how each part works and where its limits are. For an overview, start with the [main README](../README.md).
 
 ## Subsystems
 
 1.  **[Local Semantic Memory Architecture](memory_architecture.md)**
-    *   Details the dual-store setup combining SQLite (metadata) and a 4-bit TurboQuant quantized vector index (`turbovec`).
-    *   Includes data flow, initialization, retrieval, and turn-committing flowcharts and sequence diagrams.
+    *   How earlier work is stored locally and found again, by keyword and by meaning.
+    *   Diagrams of search and storage.
     *   Contains measured memory use and how to check it.
 
 2.  **[Model Context Protocol (MCP) Client Subsystem](mcp_integration.md)**
-    *   Explains how external tool servers are dynamically loaded at runtime via standard stdin/stdout JSON-RPC pipes.
-    *   Includes process life-cycle sequence diagrams and configuration blueprints.
+    *   How tools from external servers are loaded, trusted and called, and what is not supported yet.
+    *   Configuration reference and example.
 
 3.  **[Terminal UI Design System](ux_design.md)**
     *   Covers dynamic terminal-width layout, box math formulas, color token definitions, and word-wrap implementation.
@@ -19,12 +19,12 @@ Welcome to the Helix developer documentation. This directory contains detailed a
     *   Explains why top borders are split into separate `print!` calls to prevent ANSI color bleed.
 
 4.  **[Skill Registry Subsystem](skills.md)**
-    *   Details the scanning and loading of modular `.md` and `.txt` instruction files from the user configuration folder.
-    *   Explains how domain-specific behaviors are dynamically injected into the system prompt context.
+    *   Instruction files (`.md`, `.txt`) in your data directory.
+    *   The model loads one when a task calls for it; unused skills cost no context.
 
-5.  **[OpenTelemetry & Fine-Tuning Telemetry Subsystem](telemetry.md)**
-    *   Details the native OpenTelemetry tracing pipeline backed by Pydantic Logfire.
-    *   Explains noise filtering (>95% span volume reduction), memory embedding cache speedups, and fine-tuning dataset schemas for small models (SFT & DPO).
+5.  **[Tracing](telemetry.md)**
+    *   What is sent to Pydantic Logfire when tracing is on, and what that means for privacy.
+    *   The recorded fields, and how to use them as training data.
 
 ## Guides & Setup
 
@@ -33,13 +33,13 @@ Welcome to the Helix developer documentation. This directory contains detailed a
     *   Interactive command-line setup wizard, custom configuration details, and troubleshooting steps.
 
 7.  **[Core Architecture Overview](architecture.md)**
-    *   An in-depth map of orchestration loops, self-healing parser mechanisms, exact context budgeting, and container sandboxing models.
+    *   The engine loop, tool calls, verification, swarm, context budget and sandboxes.
 
 8.  **[Plugin & Extension Development](plugin_development.md)**
     *   A guide on building custom native Rust tools, configuring external MCP servers, and writing natural-language Markdown skills.
 
 9.  **[Deployment Guide](edge_deployment.md)**
-    *   Instructions for native host setups, per-session container sandboxes with resource limits, and permissionless guest VM WASM runs.
+    *   Running commands locally, in a Docker container or as WebAssembly modules.
 
 10. **[Versioning & Contribution Guide](contributing.md)**
     *   Guidelines on semantic versioning, distribution pipelines, and developer pull request lifecycle checklists.

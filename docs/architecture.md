@@ -1,45 +1,68 @@
 # Helix Architecture Overview
 
-This document provides a comprehensive technical breakdown of the Helix core runtime architecture, detailing engine orchestration, token-based context budgeting, permissions, sandboxed execution, and semantic memory.
+How the harness works: the engine loop, context budget, permissions, sandboxes and memory.
 
 ---
 
 ## 1. Core Orchestration Engine (`engine.rs`)
 
-The `Engine` struct orchestrates the autonomous agent reasoning-action trajectory loop. Rather than a simple prompt-response flow, Helix executes a stateful multi-step loop:
+The `Engine` calls the model, runs the tools it asks for, returns the results and repeats until the model gives a final answer or a limit is reached:
 
 ```mermaid
 sequenceDiagram
-    participant User as User / REPL
-    participant Engine as Orchestration Engine
-    participant Model as Model Adapter
-    participant Tools as Tool Registry
-    participant Memory as Semantic Memory
+    participant User as User
+    participant Engine as Engine
+    participant Memory as Memory
+    participant Model as Model
+    participant Tools as Tools and sandbox
+    participant Verify as Verifier
 
-    User->>Engine: Input Query
-    Engine->>Memory: Retrieve contextual memories
-    Memory-->>Engine: 5 relevant memory vectors
-    loop Reason & Act (up to Max Iterations)
-        Engine->>Model: Request completions (with history + tools)
-        Model-->>Engine: Thoughts + Tool Call JSON / Final text
-        alt Tool Call Requested
-            Engine->>Tools: Dispatch tool (permission policy, then sandbox)
-            Tools-->>Engine: Tool stdout / stderr
-        else Final Answer
-            Note over Engine: Exit reasoning loop
+    User->>Engine: Request
+    Engine->>Memory: Search
+    Memory-->>Engine: Up to 5 related notes
+    loop Until a final answer or the step limit
+        User--)Engine: Messages typed during the turn
+        Engine->>Engine: Compact the history if it does not fit
+        Engine->>Model: System prompt, history and tool descriptions
+        alt The model asks for tools
+            Model-->>Engine: Tool calls
+            Engine->>User: Approval, if the permissions require it
+            Engine->>Tools: Run the calls
+            Tools-->>Engine: Output and status
+            opt A call failed
+                Engine->>Model: Describe current state, target state and gap
+                Model-->>Engine: Advice, added to the history
+            end
+            opt Files were edited
+                Engine->>Verify: Check the changed files
+                Verify-->>Engine: Compiler or parser errors, added to the output
+            end
+        else The model answers
+            Model-->>Engine: Final answer
+            opt Code changed and tests should run
+                Engine->>Verify: Run the project's tests
+                Verify-->>Engine: If they fail: back to the model, up to 3 times
+            end
         end
     end
-    Engine->>User: Stream & Swap Markdown Card
+    Engine->>Memory: Store request and answer
+    Engine-->>User: Answer, changed files, token usage
 ```
 
-### Self-Healing Parser
-If the LLM outputs malformed tool call JSON, the `Engine` captures the parsing error, executes `classify_and_diagnose_parse_error`, and automatically sends a correction prompt to the model (up to 3 retries) before failing, ensuring high agent reliability.
+### Repair of Malformed Tool Calls
+If the model writes a tool call that is not valid JSON, the `Engine` tells it what is wrong (`classify_and_diagnose_parse_error`) and lets it try again, up to three times. After that the turn fails.
 
 ### Tool Outcomes
 Every call returns a status (`Ok`, `Error`, `Timeout`, `Denied`, `Blocked`) next to its text. The engine acts on the status only, never on words in the output. Read-only calls of a step run concurrently; calls that need approval run one at a time. A denied call ends the turn; a call blocked by a deny rule is reported to the model, which may try something else.
 
 ### Self-Correction
-When a call ends in `Error` or `Timeout`, a short extra model call without tools explains what went wrong, and its advice is added to the conversation. Disable it with `--no-reflection`. A command that exits non-zero is not a tool error: the model sees the exit code and output.
+When a call ends in `Error` or `Timeout`, an extra model call without tools writes down three things, which are added to the conversation:
+
+*   **Current state**: what is done, and why the call failed.
+*   **Target state**: what must be true for your request to be fulfilled.
+*   **Gap**: what to do next, differently from before.
+
+This happens only after failures, not after every step, to save model calls. Disable it with `--no-reflection`. A command that exits non-zero is not a tool error: the model sees the exit code and output.
 
 ### Verification (`verify.rs`)
 *   **After an edit** the changed files are checked: `cargo check`, `go vet` or `tsc` for projects, a parser for Python, JavaScript, shell, JSON and TOML. Errors are appended to the result of the edit.
@@ -50,6 +73,19 @@ When a call ends in `Error` or `Timeout`, a short extra model call without tools
 The outcome is recorded as `not_needed`, `unverified`, `passed` or `failed`.
 
 ### Swarm (`swarm.rs`)
+
+```mermaid
+graph LR
+    Lead[Lead agent] -->|goal, tasks, dependencies| Plan[Validated plan]
+    Plan -->|you approve it once| A[Agent: explore]
+    Plan --> B[Agent: edit]
+    Plan --> C[Agent: edit]
+    A -->|its result| D[Agent: edit, waits for A]
+    A & B & C & D <-.->|short notes| Notes[Shared notes]
+    B & C & D -->|own copies of the repository| Merge[Three-way merge, one copy at a time]
+    Merge -->|changes, conflicts and a short report per agent| Lead
+```
+
 The `swarm` tool takes a goal and a list of tasks with a role (`explore` or `edit`) and optional dependencies. Each task runs a full `Engine` with its own context window, session log and tools; subagents cannot start another swarm. Ready tasks run in parallel up to `max_parallel`.
 
 *   **Up**: the lead receives one bounded result with a report per task; full reports are on disk.
@@ -69,36 +105,32 @@ A thread reads the keyboard while a turn runs. Sent messages wait in a queue tha
 
 ## 2. Context Window Manager (`context.rs`)
 
-Helix manages exact token-budget allocations dynamically to prevent API payload overflows (`400 Bad Request`).
+Helix keeps each request within the model's context window.
 
-*   **Exact Token Estimation**: Utilizes `tiktoken-rs` to count tokens exactly for the system prompt, tool descriptors, and active chat history.
-*   **Response Headroom**: Allocates dedicated buffer headroom (e.g., 4,096 tokens) to guarantee the model has enough output space to complete reasoning chains.
+*   **Token Estimate**: `tiktoken-rs` counts the system prompt, tool descriptions and history with OpenAI's `cl100k` tokenizer. For other models the count is approximate.
+*   **Response Headroom**: Part of the window (512 to 16,384 tokens, depending on the window and the reasoning level, unless you set `response_headroom`) is kept free for the reply.
 *   **Compaction**: Shortens old tool output first, then replaces the oldest messages with a summary. See [context_window_engineering.md](context_window_engineering.md).
 
 ---
 
-## 3. Persistent Sandboxing (`sandbox.rs`)
+## 3. Sandboxes (`sandbox.rs`)
 
-To securely execute code generated by the model, Helix implements several sandbox backends managed through the `SandboxBackend` trait:
+Commands run through a `SandboxBackend`. The modes differ a lot in how much they protect; see [security.md](security.md):
 
-```
-                  ┌─────────────────┐
-                  │ SandboxBackend  │
-                  └────────┬────────┘
-                           │
-         ┌─────────────────┼─────────────────┐
-         ▼                 ▼                 ▼
-  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
-  │ Local Mode  │   │ Docker Mode │   │ Wasm Mode   │
-  └─────────────┘   ┌─────────────┐   └─────────────┘
-                    │ Stateful Daemon
-                    │ Cpu/Mem Limits
-                    │ Path Validations
+```mermaid
+graph TD
+    Call[Command from the model] --> Mode{sandbox_mode}
+    Mode -->|local| Confine[This machine, can write only to the workspace on Linux]
+    Mode -->|worktree| Tree[A copy of the repository, with the same limits]
+    Mode -->|docker| Docker[One container per session, 512 MB and 1 CPU]
+    Mode -->|wasm| Wasm[WebAssembly interpreter without files or network]
+    Tree -->|turn succeeded| Merge[Three-way merge into your files]
+    Tree -->|conflict or failure| Keep[The copy is kept and its path is shown]
 ```
 
 ### 3.1 Stateful Docker Sandbox
 *   **Session Container**: Starts one container (`rust:latest`) per Helix process and removes it when Helix exits, even if Helix is killed. Only the workspace is mounted; caches live inside the container. Commands run through `docker exec` and are killed there when they exceed their time limit.
-*   **Resource Constraints**: Constrains execution to `--memory 512m` and `--cpus 1.0` to guard against host resource exhaustion.
+*   **Resource Constraints**: The container gets `--memory 512m` and `--cpus 1.0`.
 *   **User Mapping**: Runs operations as the host's UID/GID to avoid producing files owned by root on the host machine.
 
 ### 3.2 Git Worktree Sandbox
@@ -127,23 +159,34 @@ See [memory_architecture.md](memory_architecture.md).
 
 ---
 
-## 5. OpenTelemetry & Logfire Tracing Subsystem (`telemetry.rs`)
+## 5. Tracing (`telemetry.rs`)
 
-Helix integrates a native, non-blocking OpenTelemetry layer backed by Pydantic Logfire:
+Off by default. When enabled, OpenTelemetry spans are sent to Pydantic Logfire, including prompts, tool arguments and tool output:
 
-*   **Asynchronous Channel Pipeline**: Spans from engine execution loops, tool dispatches, and model calls are routed via an internal Tokio `mpsc::unbounded_channel` to a background batching exporter, preventing network I/O from introducing latency into user REPL turns.
-*   **Target Noise Filtering**: Standard subscriber layers often collect thousands of micro-spans from low-level dependencies. Helix enforces an explicit `EnvFilter` directly on the OpenTelemetry layer (`helix=info,tokenizers=off,hyper=off,reqwest=off`), eliminating character-level tokenizer replacements and socket polling spans (>95% reduction in trace payload).
-*   **Synchronized Flush & Shutdown**: Short-lived commands (`helix run --trace`) utilize `telemetry.flush().await` with `tokio::sync::oneshot` channels to ensure zero span loss upon process exit.
+*   **Background Export**: Spans of turns, tool calls and model calls go through a channel to a background task that sends them in batches, so turns do not wait for the network.
+*   **Filter**: Spans of HTTP and tokenizer libraries are left out (`helix=info,tokenizers=off,hyper=off,reqwest=off`).
+*   **Flush on Exit**: Short commands (`helix run --trace`) send the remaining spans before they exit.
 *   **Dynamic Configuration**: Telemetry can be toggled on/off and configured with API tokens at runtime via `/telemetry` without restarting the process.
 
 ---
 
-## 6. Agent Trajectory Telemetry for Model Fine-Tuning (SFT & DPO)
+## 6. Records for Evaluation and Training
 
-Every executed turn is structured to serve directly as high-signal dataset examples for fine-tuning small language models (1B–8B parameters):
+Each turn gets a quality label (`high`, `medium`, `low`) from simple rules: repaired tool calls, compaction, number of steps, and whether code changes were verified. This helps to pick out examples; it does not prove that an answer was good. See [telemetry.md](telemetry.md) for the fields and their limits.
 
-*   **SFT Trajectory Structure**: Spans capture the prompt (`input`), model thoughts/step iterations, structured tool calls (`tool.name`, `tool.args`), environment observations (`tool.output`, `tool.error`), and final completion (`output`).
-*   **Preference Alignment (DPO/RLHF)**: Each turn is labeled with `dataset.quality_tier` (`"high"`, `"medium"`, `"low"`) derived from healer retries, compaction, step count and whether code changes were verified, enabling direct extraction of `chosen` vs `rejected` pairs.
-*   **Fast Extraction**: Spans are tagged with `dataset.is_training_signal = true` and `dataset.tools_used` for 1-line SQL extraction over Logfire's DataFusion MCP interface.
+---
 
-For full schema definitions and SQL queries, see [docs/telemetry.md](telemetry.md).
+## 7. Cost in Time and Memory
+
+What grows with the length of a session or the size of a repository, and what limits it. Measured on an 8-core laptop.
+
+| Work | Grows with | Limit or measure |
+| --- | --- | --- |
+| Counting tokens before each step | New messages only: counts of earlier ones are remembered | 100,000 tokens: 37 ms the first time, 0.1 ms in later steps |
+| Sending the history | Whole history, as the APIs require | Context window; compaction aims at 80% of it so that it does not run at every step |
+| Command output | Output | At most 8 MB per stream is kept in memory; the model sees the start and end |
+| Web pages | Page size | The first 5 MB are read |
+| Memory search | Memories of the workspace | Top 5; vectors take 200 bytes each |
+| Snapshots for `/undo` | Files in the repository; only changed ones are read | 20,000 files: about 50 ms |
+| Worktrees | Files in the repository | One per editing agent, at most `max_parallel` at a time |
+| Swarm | Agents | At most `max_agents` (12), `max_parallel` at a time; the lead sees a bounded report from each |

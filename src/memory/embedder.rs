@@ -105,3 +105,24 @@ impl Embedder {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real model, which the other tests replace by keyword search.
+    #[test]
+    #[ignore = "downloads the 128 MB embedding model"]
+    fn the_real_model_ranks_by_meaning() {
+        let embedder = Embedder::default();
+        let texts = [
+            "How do I sign in to the service?",
+            "Users log in with a password and a one-time code.",
+            "The build fails because a semicolon is missing.",
+        ];
+        let vectors = embedder.embed(&texts, Duration::from_secs(300)).unwrap();
+        assert!(vectors.iter().all(|v| v.len() == 384));
+        let similarity = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        assert!(similarity(&vectors[0], &vectors[1]) > similarity(&vectors[0], &vectors[2]));
+    }
+}

@@ -1,8 +1,6 @@
 # Context Window Engineering & Management
 
-In Helix, the **Context Window is the ultimate ground truth**. Regardless of the complexity of vector databases, lexical search indices, local file systems, or external MCP servers, the intelligence and accuracy of the model are entirely dictated by the exact contents of the LLM context window at the moment of the API call. 
-
-Harnessing this requires rigorous context engineering: optimizing token budgets, dynamically registering tools, and compacting conversation histories to maximize reasoning quality while preventing budget overflow.
+A model only knows what it learned in training and what is in its context window at the moment of a call. Memory, files and MCP servers help only if the right part of them ends up there. This page describes what Helix puts into the window and what it does when the window is full.
 
 ---
 
@@ -45,7 +43,7 @@ For a local Ollama server Helix sends its window as `num_ctx`; otherwise Ollama 
 
 ## 3. Dynamic Context Compaction & Management
 
-To prevent payload overflows (`400 Bad Request`) while preserving critical long-term context, `src/core/context.rs` executes a continuous context compaction cycle:
+To keep requests within the window, `src/core/context.rs` checks the size before every model call:
 
 ```mermaid
 graph TD
@@ -62,13 +60,13 @@ graph TD
 ```
 
 ### 3.1 Token Estimation
-Helix uses `tiktoken-rs` to count the exact token consumption of:
+Helix estimates tokens with `tiktoken-rs` and OpenAI's `cl100k` tokenizer. Counts for other models are approximate. It counts:
 1.  The base system prompt.
 2.  All serialized tool schemas.
-3.  The active conversation history (system messages, user inputs, assistant outputs, tool results).
+3.  The active conversation history (system messages, user inputs, assistant outputs, tool results). Counts are remembered, so each message is counted only once.
 
 ### 3.2 Response Headroom
-To ensure the LLM has sufficient output generation slots to complete its chain-of-thought planning and tool calls, Helix reserves a dedicated block of tokens (typically 4,096 tokens) as **Response Headroom**. The active context window size is calculated as:
+Helix keeps part of the window (between 512 and 16,384 tokens, depending on the window and the reasoning level, and never more than 30% of it; set `response_headroom` to choose) free for the reply. The active context window size is calculated as:
 $$\text{Active Context Window} = \text{Max Model Tokens} - \text{Response Headroom}$$
 
 ### 3.3 The Compaction Algorithm

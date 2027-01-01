@@ -10,10 +10,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 
+use crate::core::progress::{Progress, ProgressSender};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ApiFormat, AppConfig, Provider};
 use crate::tools::ToolDescriptor;
@@ -106,7 +106,7 @@ pub trait ModelAdapter: Send + Sync {
         system_prompt: &str,
         messages: &[Value],
         tools: Vec<ToolDescriptor>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<ModelResponse>;
 
     fn provider_name(&self) -> &str;
@@ -135,7 +135,7 @@ pub struct OpenAiCompatibleAdapter {
     rejected_fields: std::sync::RwLock<Vec<&'static str>>,
 }
 
-/// Request fields that are useful but not essential. If a provider answers 400 naming one of
+/// Request fields that are useful but not essential. If a provider answers 400 or 422 naming one of
 /// them, the request is repeated without it.
 const OPTIONAL_FIELDS: [&str; 3] = ["stream_options", "temperature", "reasoning_effort"];
 
@@ -594,12 +594,185 @@ impl OpenAiCompatibleAdapter {
         }
     }
 
+    /// Send a request, again after errors that are likely to pass. Returns only a successful
+    /// response.
+    async fn send(
+        &self,
+        provider: &Provider,
+        endpoint: &str,
+        mut payload: Value,
+        stream_tx: &Option<ProgressSender>,
+    ) -> Result<reqwest::Response> {
+        for attempt in 0..=MAX_HTTP_RETRIES {
+            let may_retry = attempt < MAX_HTTP_RETRIES;
+            let mut request = self.client.post(endpoint).json(&payload);
+            if let Some(key) = &provider.api_key {
+                request = request.bearer_auth(key);
+            }
+            let (problem, wait) = match request.send().await {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response) => {
+                    let status = response.status();
+                    let wait = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()?.parse().ok())
+                        .unwrap_or(1 << attempt);
+                    let body = response.text().await.unwrap_or_default();
+                    if may_retry
+                        && matches!(status.as_u16(), 400 | 422)
+                        && self.drop_rejected_field(&mut payload, &body)
+                    {
+                        continue;
+                    }
+                    let may_pass = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+                    if !may_pass || !may_retry {
+                        return Err(self.explain_status(provider, status, &body).await);
+                    }
+                    (
+                        format!("{} answered {}", provider.name, status.as_u16()),
+                        wait,
+                    )
+                }
+                Err(e) if may_retry => {
+                    tracing::warn!(error = %e, "Request failed");
+                    (format!("Cannot reach {}", provider.name), 1 << attempt)
+                }
+                Err(e) if e.is_connect() => {
+                    let hint = match provider.api_format {
+                        ApiFormat::OllamaNative => "Start it with `ollama serve`",
+                        _ => "Check your connection and the address in `helix config`",
+                    };
+                    let (name, url) = (&provider.name, &provider.base_url);
+                    anyhow::bail!("Cannot reach {name} at {url}. {hint}.");
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let wait = wait.min(MAX_WAIT_SECS);
+            tracing::warn!(attempt = attempt + 1, wait, "{problem}; retrying");
+            if let Some(tx) = stream_tx {
+                let text = format!("{problem}; trying again in {wait}s");
+                let _ = tx.send(Progress::Status(text));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    /// Remove an optional field that the provider complained about, from now on as well.
+    fn drop_rejected_field(&self, payload: &mut Value, error: &str) -> bool {
+        let Some(fields) = payload.as_object_mut() else {
+            return false;
+        };
+        let Some(field) = OPTIONAL_FIELDS
+            .into_iter()
+            .find(|f| fields.contains_key(*f) && error.contains(f))
+        else {
+            return false;
+        };
+        tracing::warn!(field, "Provider rejected an optional field; retrying");
+        fields.remove(field);
+        if let Ok(mut rejected) = self.rejected_fields.write() {
+            rejected.push(field);
+        }
+        true
+    }
+
+    async fn read_stream(
+        &self,
+        response: reqwest::Response,
+        format: &ApiFormat,
+        stream_tx: &Option<ProgressSender>,
+    ) -> Result<StreamState> {
+        let mut state = StreamState::default();
+        let mut stream = response.bytes_stream();
+        let mut line = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            for part in chunk?.split_inclusive(|byte| *byte == b'\n') {
+                line.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    let text = String::from_utf8_lossy(&line);
+                    self.process_stream_line(&text, format, &mut state, stream_tx)?;
+                    line.clear();
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&line);
+        self.process_stream_line(&text, format, &mut state, stream_tx)?;
+        Ok(state)
+    }
+
+    fn finish_stream(&self, state: StreamState, known_tools: &[String]) -> ModelResponse {
+        let StreamState {
+            text,
+            reasoning,
+            tool_calls,
+            cut_off,
+            ..
+        } = state;
+        if tool_calls.is_empty() {
+            return match self.try_parse_markdown_tool_call(&text, known_tools) {
+                Some(mut answer) => {
+                    if let ModelResponse::ToolCalls(_, message) = &mut answer
+                        && !reasoning.is_empty()
+                    {
+                        message["reasoning_content"] = json!(reasoning);
+                    }
+                    answer
+                }
+                None if cut_off => ModelResponse::Truncated(text),
+                None => ModelResponse::EndTurn(text),
+            };
+        }
+
+        let mut calls = Vec::new();
+        let mut sent = Vec::new();
+        for call in tool_calls {
+            let args = match call.arguments.trim() {
+                "" => json!({}),
+                text => match serde_json::from_str(text) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        return ModelResponse::ParseError {
+                            raw_text: text.to_string(),
+                            error: tool_args_error(&e, cut_off),
+                        };
+                    }
+                },
+            };
+            let name = call.name.unwrap_or_default();
+            let id = call_id_or_new(call.id.as_deref());
+            let mut message = json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args.to_string() }
+            });
+            if let Some(signature) = call.thought_signature {
+                message["thought_signature"] = json!(signature);
+            }
+            if let Some(extra) = call.extra_content {
+                message["extra_content"] = extra;
+            }
+            sent.push(message);
+            calls.push(ToolCall { id, name, args });
+        }
+        let mut message = json!({
+            "role": "assistant",
+            "content": if text.is_empty() { Value::Null } else { json!(text) },
+            "tool_calls": sent,
+        });
+        if !reasoning.is_empty() {
+            message["reasoning_content"] = json!(reasoning);
+        }
+        ModelResponse::ToolCalls(calls, message)
+    }
+
     fn process_stream_line(
         &self,
         line: &str,
         format: &ApiFormat,
         state: &mut StreamState,
-        stream_tx: &Option<UnboundedSender<String>>,
+        stream_tx: &Option<ProgressSender>,
     ) -> Result<()> {
         let json_str = if let Some(content) = line.strip_prefix("data:") {
             let content = content.trim();
@@ -651,7 +824,7 @@ impl OpenAiCompatibleAdapter {
                     {
                         state.reasoning.push_str(reasoning);
                         if let Some(tx) = stream_tx {
-                            let _ = tx.send(format!("\x1b[H{}", reasoning));
+                            let _ = tx.send(Progress::Reasoning(reasoning.to_string()));
                         }
                     }
 
@@ -659,7 +832,7 @@ impl OpenAiCompatibleAdapter {
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                         state.text.push_str(content);
                         if let Some(tx) = stream_tx {
-                            let _ = tx.send(content.to_string());
+                            let _ = tx.send(Progress::Text(content.to_string()));
                         }
                     }
 
@@ -668,6 +841,9 @@ impl OpenAiCompatibleAdapter {
                         for tc in tool_calls {
                             let idx =
                                 tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            if idx >= MAX_CALLS_PER_ANSWER {
+                                continue;
+                            }
                             if idx >= state.tool_calls.len() {
                                 state
                                     .tool_calls
@@ -712,14 +888,14 @@ impl OpenAiCompatibleAdapter {
                 {
                     state.reasoning.push_str(reasoning);
                     if let Some(tx) = stream_tx {
-                        let _ = tx.send(format!("\x1b[H{}", reasoning));
+                        let _ = tx.send(Progress::Reasoning(reasoning.to_string()));
                     }
                 }
 
                 if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
                     state.text.push_str(content);
                     if let Some(tx) = stream_tx {
-                        let _ = tx.send(content.to_string());
+                        let _ = tx.send(Progress::Text(content.to_string()));
                     }
                 }
 
@@ -762,6 +938,11 @@ fn tool_args_error(error: &serde_json::Error, cut_off: bool) -> String {
     }
 }
 
+const MAX_HTTP_RETRIES: u32 = 3;
+const MAX_WAIT_SECS: u64 = 30;
+/// Providers number the calls of an answer; a number beyond this is a mistake.
+const MAX_CALLS_PER_ANSWER: usize = 256;
+
 /// Everything collected while reading a streamed response.
 #[derive(Default)]
 struct StreamState {
@@ -802,7 +983,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         system_prompt: &str,
         messages: &[Value],
         tools: Vec<ToolDescriptor>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<ModelResponse> {
         let mut cache = self.resolved_provider.lock().await;
         let provider = if let Some(ref p) = *cache {
@@ -817,277 +998,43 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
 
         let format = &provider.api_format;
         let endpoint = self.endpoint(&provider.base_url, format);
-        let api_key = provider.api_key.as_deref();
 
         let streaming = stream_tx.is_some();
         let known_tools = tool_names(&tools);
-        let mut payload = self.build_payload(system_prompt, messages, tools, format, streaming);
+        let payload = self.build_payload(system_prompt, messages, tools, format, streaming);
 
         tracing::debug!(endpoint = %endpoint, "Calling model");
 
         if let Some(ref tx) = stream_tx {
-            let _ = tx.send("\x02".to_string());
+            let _ = tx.send(Progress::Busy);
         }
 
-        const MAX_HTTP_RETRIES: u32 = 3;
-        let mut resp_opt: Option<reqwest::Response> = None;
-        let mut last_err: Option<anyhow::Error> = None;
-
-        for attempt in 0..=MAX_HTTP_RETRIES {
-            let mut req = self.client.post(&endpoint).json(&payload);
-            if let Some(key) = api_key {
-                req = req.bearer_auth(key);
-            }
-
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    resp_opt = Some(resp);
-                    break;
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let retry_after_secs = resp
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok());
-                    let body = resp.text().await.unwrap_or_default();
-
-                    if status == reqwest::StatusCode::UNAUTHORIZED
-                        && provider.name == "Ollama Cloud"
-                    {
-                        if let Some(ref tx) = stream_tx {
-                            let _ = tx.send("\x03".to_string());
-                        }
-                        anyhow::bail!(
-                            "Ollama Cloud authentication failed (401 Unauthorized).\n\n\
-                             Please verify that:\n\
-                             1. You have a valid Ollama account on https://ollama.com\n\
-                             2. You have configured a valid API key for Ollama Cloud in Helix (using `/config` or via config.toml)."
-                        );
-                    }
-
-                    if status == reqwest::StatusCode::BAD_REQUEST
-                        && attempt < MAX_HTTP_RETRIES
-                        && let Some(field) = OPTIONAL_FIELDS
-                            .into_iter()
-                            .find(|f| payload.get(f).is_some() && body.contains(f))
-                    {
-                        tracing::warn!(field, "Provider rejected an optional field; retrying");
-                        if let Some(map) = payload.as_object_mut() {
-                            map.remove(field);
-                        }
-                        if let Ok(mut rejected) = self.rejected_fields.write() {
-                            rejected.push(field);
-                        }
-                        continue;
-                    }
-
-                    let is_transient = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
-                    if is_transient && attempt < MAX_HTTP_RETRIES {
-                        let wait_secs = retry_after_secs.unwrap_or(1u64 << attempt).min(30);
-                        tracing::warn!(
-                            %status,
-                            attempt = attempt + 1,
-                            wait_secs,
-                            "Transient HTTP error; retrying"
-                        );
-                        if let Some(tx) = &stream_tx {
-                            let _ = tx.send(format!(
-                                "\x1b[S{} answered {}; trying again in {wait_secs}s",
-                                provider.name,
-                                status.as_u16()
-                            ));
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-                        continue;
-                    }
-                    last_err = Some(self.explain_status(&provider, status, &body).await);
-                    break;
-                }
-                Err(e) => {
-                    if attempt < MAX_HTTP_RETRIES {
-                        let wait_secs = 1u64 << attempt;
-                        tracing::warn!(
-                            error = %e,
-                            attempt = attempt + 1,
-                            wait_secs,
-                            "Transient request error; retrying"
-                        );
-                        if let Some(tx) = &stream_tx {
-                            let _ = tx.send(format!(
-                                "\x1b[SCannot reach {}; trying again in {wait_secs}s",
-                                provider.name
-                            ));
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-                        continue;
-                    }
-                    last_err = Some(if e.is_connect() {
-                        let hint = match provider.api_format {
-                            ApiFormat::OllamaNative => "Start it with `ollama serve`",
-                            _ => "Check your connection and the address in `helix config`",
-                        };
-                        anyhow::anyhow!(
-                            "Cannot reach {} at {}. {hint}.",
-                            provider.name,
-                            provider.base_url
-                        )
-                    } else {
-                        e.into()
-                    });
-                    break;
-                }
-            }
+        let sent = self.send(&provider, &endpoint, payload, &stream_tx).await;
+        if let Some(tx) = &stream_tx {
+            let _ = tx.send(Progress::Idle);
         }
+        let response = sent?;
 
-        if let Some(ref tx) = stream_tx {
-            let _ = tx.send("\x03".to_string());
-        }
-
-        let resp_val = match resp_opt {
-            Some(r) => r,
-            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("API call failed"))),
-        };
-
-        if streaming {
-            let mut stream = resp_val.bytes_stream();
-            let mut state = StreamState::default();
-            let mut line_buf = Vec::new();
-
-            while let Some(chunk_res) = stream.next().await {
-                let chunk = chunk_res?;
-                for &byte in chunk.iter() {
-                    if byte == b'\n' {
-                        let line = String::from_utf8_lossy(&line_buf).to_string();
-                        line_buf.clear();
-                        if !line.trim().is_empty() {
-                            self.process_stream_line(&line, format, &mut state, &stream_tx)?;
-                        }
-                    } else {
-                        line_buf.push(byte);
-                    }
-                }
-            }
-            if !line_buf.is_empty() {
-                let line = String::from_utf8_lossy(&line_buf).to_string();
-                if !line.trim().is_empty() {
-                    self.process_stream_line(&line, format, &mut state, &stream_tx)?;
-                }
-            }
-
-            if let Some(usage) = state.usage {
-                self.record_usage(usage);
-            }
-            let StreamState {
-                text: full_text,
-                reasoning: full_reasoning,
-                tool_calls: acc_tool_calls,
-                cut_off,
-                ..
-            } = state;
-
-            if !acc_tool_calls.is_empty() {
-                let mut calls = Vec::new();
-                let mut tool_calls_json = Vec::new();
-                for atc in acc_tool_calls {
-                    let name = atc.name.clone().unwrap_or_default();
-                    let id = call_id_or_new(atc.id.as_deref());
-                    let args_str = atc.arguments.trim();
-                    let args = if args_str.is_empty() {
-                        json!({})
-                    } else {
-                        match serde_json::from_str::<Value>(args_str) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return Ok(ModelResponse::ParseError {
-                                    raw_text: args_str.to_string(),
-                                    error: tool_args_error(&e, cut_off),
-                                });
-                            }
-                        }
-                    };
-                    calls.push(ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        args: args.clone(),
-                    });
-
-                    let mut tc_val = json!({
-                        "id": id,
-                        "type": "function",
-                        "function": { "name": name, "arguments": args.to_string() }
-                    });
-                    if let Some(sig) = atc.thought_signature {
-                        tc_val["thought_signature"] = json!(sig);
-                    }
-                    if let Some(extra) = atc.extra_content {
-                        tc_val["extra_content"] = extra;
-                    }
-                    tool_calls_json.push(tc_val);
-                }
-
-                let mut normalized_message = json!({
-                    "role": "assistant",
-                    "content": if full_text.is_empty() { Value::Null } else { json!(full_text) },
-                    "tool_calls": tool_calls_json,
-                });
-                if !full_reasoning.is_empty() {
-                    normalized_message["reasoning_content"] = json!(full_reasoning);
-                }
-                tracing::Span::current().record(
-                    "response_type",
-                    format!("tool_calls({})", calls.len()).as_str(),
-                );
-                Ok(ModelResponse::ToolCalls(calls, normalized_message))
-            } else {
-                if let Some(mut resp) = self.try_parse_markdown_tool_call(&full_text, &known_tools)
-                {
-                    if !full_reasoning.is_empty()
-                        && let ModelResponse::ToolCalls(_, ref mut norm) = resp
-                    {
-                        norm["reasoning_content"] = json!(full_reasoning);
-                    }
-                    tracing::Span::current().record("response_type", "markdown_tool_call");
-                    return Ok(resp);
-                }
-                if cut_off {
-                    tracing::Span::current().record("response_type", "truncated");
-                    return Ok(ModelResponse::Truncated(full_text));
-                }
-                tracing::Span::current().record("response_type", "end_turn");
-                Ok(ModelResponse::EndTurn(full_text))
-            }
+        let (usage, answer) = if streaming {
+            let mut state = self.read_stream(response, format, &stream_tx).await?;
+            (state.usage.take(), self.finish_stream(state, &known_tools))
         } else {
-            let resp: Value = resp_val.json().await?;
-            tracing::debug!(response = %resp, "Raw model response");
-
-            let span = tracing::Span::current();
-            if let Some(usage) = TokenUsage::from_response(&resp, format) {
-                self.record_usage(usage);
-            }
-
-            let model_response = self.parse_response(&resp, format, &known_tools)?;
-            match &model_response {
-                ModelResponse::EndTurn(_) => {
-                    span.record("response_type", "end_turn");
-                }
-                ModelResponse::ToolCalls(calls, _) => {
-                    span.record(
-                        "response_type",
-                        format!("tool_calls({})", calls.len()).as_str(),
-                    );
-                }
-                ModelResponse::Truncated(_) => {
-                    span.record("response_type", "truncated");
-                }
-                ModelResponse::ParseError { .. } => {
-                    span.record("response_type", "parse_error");
-                }
-            }
-
-            Ok(model_response)
+            let body: Value = response.json().await?;
+            tracing::debug!(response = %body, "Raw model response");
+            let usage = TokenUsage::from_response(&body, format);
+            (usage, self.parse_response(&body, format, &known_tools)?)
+        };
+        if let Some(usage) = usage {
+            self.record_usage(usage);
         }
+        let kind = match &answer {
+            ModelResponse::EndTurn(_) => "end_turn".to_string(),
+            ModelResponse::ToolCalls(calls, _) => format!("tool_calls({})", calls.len()),
+            ModelResponse::Truncated(_) => "truncated".to_string(),
+            ModelResponse::ParseError { .. } => "parse_error".to_string(),
+        };
+        tracing::Span::current().record("response_type", kind.as_str());
+        Ok(answer)
     }
 
     fn provider_name(&self) -> &str {

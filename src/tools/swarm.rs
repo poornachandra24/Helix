@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::config::{ApiFormat, AppConfig};
 use crate::core::engine::Engine;
 use crate::core::persistence::Session;
+use crate::core::progress::Progress;
 use crate::core::prompt::{self, Surface};
 use crate::core::verify::Verifier;
 use crate::tools::policy::ApprovalRequest;
@@ -375,12 +376,12 @@ impl Swarm {
         let sandbox = fork.as_ref().unwrap_or(&self.sandbox).clone();
 
         let mut engine = self.engine(agent, &sandbox, fork.is_some()).await?;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let watcher = self.clone();
         tokio::spawn(async move {
-            while let Some(message) = rx.recv().await {
-                if let Some(activity) = message.strip_prefix("\x1b[S") {
-                    watcher.set(agent, State::Running(activity.to_string()));
+            while let Some(progress) = rx.recv().await {
+                if let Progress::Status(activity) = progress {
+                    watcher.set(agent, State::Running(activity));
                 }
             }
         });

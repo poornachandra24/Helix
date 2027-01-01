@@ -1,23 +1,23 @@
 # Local Semantic Memory Architecture
 
-Helix implements an offline, high-performance semantic memory store to persist and retrieve relevant past workspace interactions. This allows the agent to maintain context across sessions without bloating the active LLM context window.
+Helix stores notes about earlier work on your machine and adds the ones related to your request to the message. Notes can be outdated or irrelevant, and the model is told so. When a hosted model is used, the notes that are added are sent to it like the rest of the message.
 
 ---
 
 ## 1. Subsystem Components
 
 *   **SQLite Metadata Store & FTS5 BM25 Search**: A local SQL database (`memory_meta.db`) that stores text snippets, associated files, and workspace directories. Uses SQLite's FTS5 extension to perform full-text BM25 search alongside vector queries.
-*   **turbovec Quantized Index**: A high-performance vector index (`memory_index.tvim`) utilizing **4-bit TurboQuant Vector Quantization** for up to 16x memory compression. Vectors are matched using SIMD-accelerated cosine similarity.
-*   **fastembed-rs ONNX Embeddings**: Automatically loads and caches the `BAAI/bge-small-en-v1.5` text embedding model (384 dimensions) completely offline using ONNX Runtime.
-*   **BM25 Hybrid Retrieval**: Combines semantic embeddings with lexical FTS5 queries using Reciprocal Rank Fusion (RRF) to retrieve highly relevant context matches.
-*   **Post-Mortem Reflective Memory**: Automatically summarizes and index-serializes the user-agent interaction session upon exit, feeding into long-term recall cache.
-*   **Workspace Filtering & Allowlist**: To isolate workspaces, queries are filtered by mapping workspace row IDs from SQLite directly into `turbovec`'s search allowlist. This prevents memory leakage between projects.
+*   **turbovec Quantized Index**: A vector index (`memory_index.tvim`) that stores 4 instead of 32 bits per dimension, about an eighth of the size.
+*   **fastembed-rs ONNX Embeddings**: Runs the `BAAI/bge-small-en-v1.5` embedding model (384 dimensions) on your machine with ONNX Runtime. It is downloaded once (128 MB); after that no network is needed.
+*   **BM25 Hybrid Retrieval**: Combines semantic embeddings with lexical FTS5 queries using Reciprocal Rank Fusion (RRF).
+*   **Post-Mortem Reflective Memory**: When you leave a session, the model writes a summary that is stored for later.
+*   **Workspace Filtering & Allowlist**: To isolate workspaces, queries are filtered by mapping workspace row IDs from SQLite directly into `turbovec`'s search allowlist. Notes of one project are not shown in another.
 
 ---
 
-## 2. Helix Knowledge Framework: Procedural, Episodic, and Long-Term Knowledge
+## 2. What Is Remembered
 
-Helix structures its intelligence and grounding layers around three distinct forms of knowledge representation:
+Three kinds of knowledge, with different lifetimes:
 
 ```mermaid
 graph TD
@@ -27,31 +27,31 @@ graph TD
     end
 
     subgraph Episodic Knowledge
-        History[Active Chat Turns] --> PMR[Post-Mortem Reflection Summary]
+        History[Finished Turns] --> PMR[Summary at the End of a Session]
     end
 
     subgraph Long-Term Knowledge
-        PMR --> SQLite[SQLite Metadata Index]
-        PMR --> TVec[turbovec Vector Store]
+        History & PMR --> SQLite[SQLite: Text and Keywords]
+        SQLite -->|at the next search| TVec[turbovec Vector Store]
         SQLite & TVec --> Retrieval[Hybrid BM25 + Vector Search]
         Retrieval --> UserMessage[Added to the Next User Message]
     end
 ```
 
 ### 2.1 Procedural Knowledge (Execution & Correction)
-Procedural knowledge governs *how* the agent interacts with the workspace and rectifies execution errors in real-time.
-*   **Self-Correction**: When a tool call fails, a short extra model call explains why and what to do differently.
+Advice after a failed tool call. It lasts for the session.
+*   **Self-Correction**: When a tool call fails, an extra model call writes down the current state, the target state and how to close the gap between them.
 *   **Grounding**: The advice is added to the conversation, so the following steps can use it. Nothing is written to the workspace.
 
 ### 2.2 Episodic Knowledge (Session Summarization)
-Episodic knowledge captures the *history of interactions* as distinct episodes of work.
-*   **Post-Mortem Session Reflection**: Rather than raw logging, when a REPL session ends (or `/clear` is called), Helix initiates an autonomous LLM turn to synthesize a structured Markdown summary of the entire session history.
+One summary per session.
+*   **Post-Mortem Session Reflection**: When a REPL session ends (or `/clear` is called), one extra model call writes a Markdown summary of the session.
 *   **Structured Metadata**: The summary captures goals met, technical decisions made (e.g. implementation details), and outstanding issues to resolve next.
 
 ### 2.3 Long-Term Knowledge (Recall & Application)
-Long-term knowledge provides *retrospective continuity* across multiple programming sessions.
+Summaries and past turns that later sessions can find.
 *   **Vectorization & Indexing**: The episodic post-mortem summaries are saved as physical files under `<state_dir>/memory/sessions/` and indexed using `fastembed-rs` embeddings (384 dimensions) into the `turbovec` index and SQLite metadata database.
-*   **Hybrid Context Retrieval**: When starting a subsequent session in the same workspace, Helix queries the long-term store using Reciprocal Rank Fusion (RRF) combining semantic vector queries with lexical BM25 search. The retrieved reflection summaries are added to the user's message as notes that may be outdated, allowing the agent to inherit previous learnings, avoid repeating past troubleshooting steps, and build directly on top of past accomplishments.
+*   **Hybrid Context Retrieval**: When starting a subsequent session in the same workspace, Helix queries the long-term store using Reciprocal Rank Fusion (RRF) combining semantic vector queries with lexical BM25 search. The retrieved reflection summaries are added to the user's message as notes that may be outdated.
 
 ---
 
@@ -144,6 +144,8 @@ sequenceDiagram
         Engine->>User: Show advice
     end
 
+    Engine->>Memory: insert(request and answer), if the turn succeeded
+
     Note over User, LLM: SESSION EXIT / EPISODIC CONSOLIDATION
     User->>Engine: Exit Command (/exit or /clear)
     Engine->>LLM: Call post-mortem prompt with entire session transcript
@@ -169,7 +171,7 @@ The same text can be embedded several times in a session, and each ONNX evaluati
 
 `HelixMemoryEngine` incorporates an internal memory embedding cache:
 *   **Bounded Cache**: Maintains an in-memory `HashMap<String, Vec<f32>>` bounded to 512 entries.
-*   **Deduplication**: Repeated queries hit the cache in **0.001 ms**.
+*   **Repeated Texts**: The same text is embedded only once while it is in the cache.
 
 ---
 
@@ -215,24 +217,20 @@ To match exact technical vocabulary (such as function names, API keys, error cod
 
 ## 8. Post-Mortem Reflective Memory
 
-Upon termination of a REPL session (via `/exit` or normal interrupt), the harness triggers an autonomous compilation pipeline:
+Upon termination of a REPL session (via `/exit` or normal interrupt), Helix summarizes and stores the session:
 
 ```mermaid
 graph LR
     History[Session History Buffer] --> Summarize[LLM Summarization Module]
     Summarize --> SummaryMarkdown[Markdown Session Summary]
-    SummaryMarkdown --> Vectorize[fastembed BGE-small Embedder]
-    SummaryMarkdown --> StoreSQL[SQLite Metadata Indexer]
-    Vectorize & StoreSQL --> Index[Local Memory Index]
+    SummaryMarkdown --> File[File in state_dir/memory/sessions]
+    SummaryMarkdown --> StoreSQL[SQLite: Text and Keywords]
+    StoreSQL -->|at the next search| Vectorize[Vector from BGE-small, added to the index]
 ```
 
 - **Summarization**: The engine passes the active session history to the LLM cloud/local engine, asking it to write a structured summary highlighting the goals achieved, technical decisions made, and outstanding issues.
-- **Indexing**: The generated summary is written to `<state_dir>/memory/sessions/` and automatically embedded and indexed in SQLite and `turbovec`. Summaries are redacted for secrets and only visible in the workspace they came from. Future sessions starting in the same workspace automatically inherit these key learnings.
+- **Indexing**: The generated summary is written to `<state_dir>/memory/sessions/` and indexed in SQLite; it gets its vector at the next search. Summaries are redacted for secrets and only visible in the workspace they came from. Later sessions in the same workspace can find them.
 
-### 8.1 Long-Term Evolution & Multi-Session Dynamics (Over Time)
-As you execute multiple programming sessions in a workspace, Helix's reflective memory index evolves. This provides three critical benefits over time:
+### 8.1 What to Expect
 
-1.  **Context-Sparing History Preservation**: Raw, verbose session transcripts grow exponentially and would quickly saturate the LLM's context window. By condensing each session into a highly dense Markdown reflection (~500 tokens), Helix can index and recall weeks of workspace history simultaneously without exceeding active token limits.
-2.  **Mitigation of Catastrophic Forgetting**: Instead of forcing the model to remember all past actions, Helix uses vector similarity and full-text keyword indexing to perform dynamic retrieval. If you query about a module modified three weeks ago, Helix retrieves only the specific session summary where those architectural decisions were made. This ensures relevant historical context is loaded on-demand, preventing the agent from repeating previously solved mistakes.
-3.  **Active Developer Handover (Warm Starts)**: On starting any new REPL session in the workspace, the top RRF-ranked summaries are retrieved and added to the conversation. This acts as a real-time handover bridge: the agent immediately knows where you left off, what decisions were finalized, and what outstanding issues require attention next, enabling an immediate warm start.
-
+A summary is much shorter than the session it describes, so many sessions can be searched without filling the context window. The cost is detail: a summary can omit things or get them wrong, and search can miss a relevant note. Check important facts against the code, and remove wrong notes with `/forget` or `/memory --clear`. Rules that must always apply belong in `AGENTS.md`, not in memory.

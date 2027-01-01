@@ -205,25 +205,41 @@ impl HelixMemoryEngine {
         Ok(())
     }
 
+    /// The newest memories of this workspace with the time they were made.
+    pub fn recent(
+        &self,
+        workspace_path: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT text, created_at FROM memory_metadata WHERE workspace_path = ? \
+             ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = statement.query_map(rusqlite::params![workspace_path, limit as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Delete the last recorded memory item for this workspace.
     pub fn delete_last_memory(&mut self, workspace_path: &str) -> anyhow::Result<bool> {
         use rusqlite::OptionalExtension;
-        let last_row: Option<(i64, String)> = self.db.query_row(
-            "SELECT id, text FROM memory_metadata WHERE workspace_path = ? ORDER BY id DESC LIMIT 1",
-            rusqlite::params![workspace_path],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?;
-
-        if let Some((id, _text)) = last_row {
-            self.db.execute(
-                "DELETE FROM memory_metadata WHERE id = ?",
-                rusqlite::params![id],
-            )?;
-            self.persist()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let last: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT id FROM memory_metadata WHERE workspace_path = ? ORDER BY id DESC LIMIT 1",
+                [workspace_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = last else {
+            return Ok(false);
+        };
+        self.db
+            .execute("DELETE FROM memory_metadata WHERE id = ?", [id])?;
+        self.index.remove(id as u64);
+        self.persist()?;
+        Ok(true)
     }
 
     /// Retrieves memories matching the query, restricted to the active workspace.

@@ -1,6 +1,6 @@
 # Helix Plugin & Extension Development Guide
 
-This guide details how to extend the Helix agent's capabilities by writing custom Rust Tools, connecting external Model Context Protocol (MCP) servers, or adding new Markdown Skills.
+Three ways to extend the harness: tools written in Rust, MCP servers, and skills written in Markdown.
 
 ---
 
@@ -106,7 +106,7 @@ Add the external server specifications to your `mcp_config.json` (located in the
 
 ## 3. Creating Markdown Skills
 
-Skills are modular, natural-language behavioral guidelines stored in the `skills/` subdirectory within your platform's data folder (e.g., `~/.local/share/helix/skills/` on Linux, `~/Library/Application Support/com.helix.helix/skills/` on macOS, or `%USERPROFILE%\AppData\Roaming\helix\helix\data\skills\` on Windows). They allow you to inject expert behaviors dynamically without writing Rust code.
+Skills are modular, natural-language behavioral guidelines stored in the `skills/` subdirectory within your platform's data folder (e.g., `~/.local/share/helix/skills/` on Linux, `~/Library/Application Support/com.helix.helix/skills/` on macOS, or `%USERPROFILE%\AppData\Roaming\helix\helix\data\skills\` on Windows). They add instructions, not new abilities.
 
 ### 3.1 Skill Structure
 Create a markdown file with YAML frontmatter at the top:
@@ -128,5 +128,4 @@ When auditing Rust code, check for the following anti-patterns:
 
 ### 3.2 Dynamic Ingest
 * Helix's `SkillRegistry` automatically scans the skills directory on startup.
-* All `.txt` and `.md` files found in the skills directory are compiled.
-* The combined skills block is automatically appended into the system prompt context for the session.
+* The model sees the names of all `.txt` and `.md` files there and loads one when a task calls for it. See [skills.md](skills.md).

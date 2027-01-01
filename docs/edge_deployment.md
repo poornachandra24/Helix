@@ -1,17 +1,17 @@
 # Helix Deployment Guide
 
-This guide details how to deploy and configure Helix across different runtime environments: Local, Docker containers, and WebAssembly (Wasm) guests.
+How to run the commands of a Helix session locally, in a Docker container, or as WebAssembly (Wasm) modules.
 
 ---
 
 ## 1. Local Execution & Development
 
-Running Helix natively on the host machine provides maximum speed and full access to system resources.
+Commands run directly on your machine. This is the fastest mode and the least protected one.
 
 ### Prerequisites
-*   Rust 2024 edition (rustc 1.82+)
+*   A current stable Rust toolchain (edition 2024 needs 1.85 or newer), only to build from source
 *   Docker (optional, for sandboxed mode)
-*   Nvidia/AMD BLAS runtimes (optional, for fast vector operations)
+*   On Linux, `libopenblas-dev` and `gfortran` to build from source
 
 ### Building the Binary
 ```bash
@@ -27,9 +27,9 @@ Helix configures itself in your home directory under the following locations:
 
 ---
 
-## 2. Stateful Docker Sandbox Environment
+## 2. Docker Sandbox
 
-For secure, isolated code execution, configure Helix to run in **Docker Sandbox Mode**.
+This mode gives the strongest protection Helix offers: commands see only the workspace. They can still change everything in it and use the network.
 
 ### 2.1 Activation
 In the REPL, switch sandbox modes:
@@ -49,25 +49,25 @@ When sandboxing is set to `Docker`, Helix launches a background container (`rust
 *   **User Ownership**: Maps container operations to the host's exact UID/GID to avoid writing root-owned files to the host.
 
 ### 2.3 Resource Boundaries
-The daemon container enforces strict hardware resource allocations:
+The container is started with limits on memory and CPU, roughly like this:
 ```bash
 docker run -d --rm \
   --memory 512m \
   --cpus 1.0 \
   -v $CWD:/workspace \
-  rust:latest tail -f /dev/null
+  rust:latest cat
 ```
 
 ---
 
 ## 3. WebAssembly (Wasm) Execution
 
-For ultra-lightweight, near-instant sandboxed execution without Docker overhead, Helix supports a **Wasm Sandbox Mode**.
+In **Wasm mode** there is no shell. The model can only run WebAssembly modules that are already compiled. `wasmi` has an open security advisory, so do not rely on this mode alone against hostile modules (see [security.md](security.md)).
 
 ### 3.1 Execution Engine (`wasmi`)
 Helix uses the `wasmi` interpreter to execute compiled WebAssembly modules locally:
 1.  **Jail Directory**: Restricts Wasm operations to a localized `wasm_jail/` folder.
-2.  **WASI & Metered Security**: Exposes controlled system calls via WASI (clock, stdout, stderr, stdin) restricted to a sandboxed directory jail, while enforcing strict execution fuel limits to prevent resource exhaustion and infinite loops.
+2.  **WASI and Fuel**: Modules get the clock, standard input and output and the jail directory through WASI. A fuel limit stops endless loops.
 
 ### 3.2 Running a Module
 Use the `wasm_execute` tool by placing your compiled WebAssembly file (`.wasm`) in the workspace:

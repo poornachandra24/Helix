@@ -1,29 +1,25 @@
 # Helix Terminal UI Design
 
-This document describes the terminal UI system used in `src/cli/repl.rs` and `src/core/engine.rs`.
+This document describes the terminal interface.
+
+| File in `src/cli/` | Contents |
+| --- | --- |
+| `editor.rs` | Input line: editing, history, suggestions |
+| `steer.rs` | Keyboard while a turn runs |
+| `repl/mod.rs` | The loop: read, run, summarize |
+| `repl/commands.rs`, `completion.rs` | Slash commands, their list and suggestions |
+| `repl/printer.rs` | Live answer, spinner and notes |
+| `repl/display.rs` | Boxes, headings and tables |
 
 ---
 
 ## 1. Dynamic Layout
 
-All UI element widths are computed dynamically at runtime during each stream cycle from the active terminal column count. Rather than hardclamping at a maximum of 110 columns, the layout dynamically adjusts:
-
-```rust
-let terminal_width = console::Term::stdout()
-    .size_checked()
-    .map(|(_, cols)| cols as usize)
-    .unwrap_or(80);
-
-let content_width = terminal_width.saturating_sub(8).max(40);
-```
-
-- **`terminal_width`**: Actual terminal columns, queried live.
-- **`content_width`**: The writable area inside a box. Scales to full screen on large monitors, with a minimum fallback to 40.
-- **Outer box width**: `content_width + 8` characters.
+Boxes are as wide as the terminal, asked again for every line, so resizing takes effect at once. `content_width()` is the number of columns minus 8 for borders and padding, and at least 40.
 
 ### Raw Mode & Stdin Event Loop
 The REPL uses a native `crossterm` event loop instead of synchronous blocking reads.
-- **`RawModeGuard`**: An RAII guard that manages the raw terminal transition. It automatically disables raw mode upon drop (even during panic) to prevent terminal state leakage.
+- **`RawMode`**: An RAII guard that manages the raw terminal transition. It automatically disables raw mode upon drop (even during panic) to prevent terminal state leakage.
 - **Input editor (`src/cli/editor.rs`)**: The text and cursor live in `Buffer`; `layout` wraps them by display width, so wide characters and multi-line input keep the cursor in place. Suggestions for `/` commands and `@` files appear below the input.
 - **Bracketed Paste**: Enabled via `crossterm::event::EnableBracketedPaste`, allowing multi-line code blocks to be pasted without executing intermediate lines.
 - **Carriage Returns**: In raw mode, all newline operations must print carriage returns (`\r\n`) to prevent diagonal cascading text.
@@ -32,14 +28,7 @@ The REPL uses a native `crossterm` event loop instead of synchronous blocking re
 
 ## 2. Box Math
 
-Given `content_width = W`:
-
-| Element | Width formula |
-|---------|--------------|
-| Top border dashes | `W - title.len()` |
-| Content row padding | `format!("  {:W$}  ", line)` → `W + 4` chars |
-| Bottom border dashes | `W + 4` |
-| Outer box total | `W + 8` |
+Given `content_width = W`, every line of a box is `W + 6` columns wide after an indentation of two. Padding is computed from the display width, without color codes, so wide characters such as `日本語` stay aligned. `display.rs` has a test for this.
 
 ### Rounded corners
 
@@ -49,24 +38,6 @@ All boxes use Unicode rounded box-drawing corners for a clean console layout. In
   ╭── Label ────────────────────────╮
   │  content here                   │
   ╰────────── [Elapsed: X.XXs] ─────╯
-```
-
-### Avoiding ANSI color bleed on headers
-
-The top border is printed as **separate `print!` calls** — never as a single nested `format!`. This prevents the inner `\x1b[0m` reset from the styled label from stripping the border color applied to the trailing dashes:
-
-```rust
-// CORRECT — three separate calls
-print!("  ");
-print!("{}", border_color.apply_to("╭── "));
-print!("{}", header_color.apply_to(title));
-println!("{}", border_color.apply_to(format!(" {}╮", "─".repeat(dashes_count))));
-
-// WRONG — inner reset bleeds into trailing dashes
-println!("{}", border_color.apply_to(format!("╭── {} {}╮",
-    header_color.apply_to(title),   // emits \x1b[0m, resets border_color
-    "─".repeat(dashes_count)        // now renders in terminal default white
-)));
 ```
 
 ---
@@ -81,7 +52,7 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 | Labels (model, workspace, …) and key hints | Dimmed | Muted text |
 | Values | Default | Shortened to the terminal width |
 
-### User Input box (`src/cli/repl.rs`)
+### Your request
 
 | Element | Color | Description |
 |---------|-------|-------------|
@@ -89,7 +60,7 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 | Header label `You` | Blue (Bold) | Bold blue |
 | Body text | Default | Terminal default text |
 
-### Agent Response box (`src/cli/repl.rs`)
+### Answer
 
 | Element | Color | Description |
 |---------|-------|-------------|
@@ -97,7 +68,7 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 | Header label `Helix` | Yellow (Bold) | Bold yellow |
 | Elapsed timer label | Yellow (Bold) | Bold yellow (same as header) |
 
-### Spinner (`src/cli/repl.rs`)
+### Spinner
 
 | Element | Color | Description |
 |---------|-------|-------------|
@@ -115,19 +86,18 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 
 ---
 
-## 4. Word Wrapping & Markdown Rendering
+## 4. The Answer
 
-We use a hybrid approach to balance streaming response indicators with high-fidelity markdown rendering:
+- **While it arrives**, text is shown in an open box and wrapped at spaces. A spinner shows what is running before that and between steps.
+- **When it is complete**, the box is replaced by the same text rendered as Markdown with `termimad`. An answer that has already scrolled off the screen stays as it is, because it cannot be replaced.
 
-- **Buffer and Spin**: During token generation, tokens are buffered into a complete response string while displaying an async tick spinner (`⠋ thinking...`).
-- **Markdown Formatting**: When token generation completes, the full response is rendered via `termimad` (using a default responsive terminal skin) to wrap text to `content_width` and handle rich formatting (bold, lists, headers, code blocks).
-- **ANSI-Aware Border Alignment**: The rendered lines (containing ANSI formatting escape sequences) are parsed line-by-line. We use `console::strip_ansi_codes` to determine each line's actual display width, ensuring spaces are padded correctly and the box's borders stay aligned.
+The engine and the tools report with `Progress` (`src/core/progress.rs`): text, reasoning, status, notes, busy and idle. Text from the model can never be mistaken for a signal.
 
 ---
 
-## 5. Post-Response Telemetry Format
+## 5. Notes
 
-All post-box telemetry is sent via the `\x1b[T` token prefix through the streaming channel and printed *after* the response box closes. The intended visual layout is:
+Notes that arrive while the box is open are printed below it:
 
 ```
   ╰──────────────── [Elapsed: 6.18s] ─────────────────╯
@@ -136,7 +106,7 @@ All post-box telemetry is sent via the `\x1b[T` token prefix through the streami
   ▲ Code was changed but not tested
 ```
 
-**Rules for all telemetry messages:**
+**Rules for notes:**
 - Indent with 2 spaces (`"  "`).
 - Use a single character bullet/symbol prefix, not box-drawing characters (no `│`, `└`, `┌`).
 - No trailing horizontal dashes or separators — these visually anchor to nothing after the box has closed.
@@ -145,15 +115,13 @@ All post-box telemetry is sent via the `\x1b[T` token prefix through the streami
 
 ## 6. Agent Loop Counter
 
-The engine can run up to `max_iterations` (default: 20) tool-use iterations per turn. The spinner shows the current one:
+The engine can run up to `max_iterations` (20 in the terminal, 30 in `helix run`) tool-use iterations per turn. The spinner shows the current one:
 
 ```
-  ⠋ Working (step 3)...
+  ⠋ Thinking (step 3)
 ```
 
 Each tool call also prints one line describing it. Lines from subagents start with the name of the agent. Text typed during the turn replaces the spinner line until it is sent.
-
-The counter gives developers visibility into agentic behavior without overwhelming regular users with implementation detail.
 
 ---
 

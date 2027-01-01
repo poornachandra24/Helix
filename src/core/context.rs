@@ -1,12 +1,41 @@
 use crate::tools::ToolDescriptor;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use tiktoken_rs::{CoreBPE, cl100k_base};
 
 static BPE: OnceLock<Option<CoreBPE>> = OnceLock::new();
 
 fn get_bpe() -> Option<&'static CoreBPE> {
     BPE.get_or_init(|| cl100k_base().ok()).as_ref()
+}
+
+/// Token counts of texts seen before. The whole conversation is counted before every step, and
+/// all but the newest messages are the same as in the step before.
+static COUNTS: LazyLock<Mutex<HashMap<(u64, usize), usize>>> = LazyLock::new(Mutex::default);
+const MAX_COUNTS: usize = 20_000;
+/// Shorter texts are as quick to count as to look up.
+const MIN_REMEMBERED: usize = 64;
+
+fn remembered(text: &str, count: impl FnOnce() -> usize) -> usize {
+    if text.len() < MIN_REMEMBERED {
+        return count();
+    }
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (hasher.finish(), text.len());
+    let counts = || COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = counts().get(&key) {
+        return *known;
+    }
+    let tokens = count(); // without the lock, as this can take a while
+    let mut counts = counts();
+    if counts.len() >= MAX_COUNTS {
+        counts.clear();
+    }
+    counts.insert(key, tokens);
+    tokens
 }
 
 // ──────────────────────────────────────────────
@@ -26,7 +55,7 @@ impl TokenEstimator {
             return 0;
         }
         if let Some(bpe) = get_bpe() {
-            bpe.encode_with_special_tokens(text).len()
+            remembered(text, || bpe.encode_with_special_tokens(text).len())
         } else {
             // Heuristic fallback: count structural chars to detect code/JSON density
             let structural = text
@@ -605,6 +634,16 @@ impl Default for ContextManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_counted_only_once() {
+        let text = "a text that is long enough to be remembered by its hash and length, v1";
+        assert_eq!(remembered(text, || 17), 17);
+        assert_eq!(remembered(text, || unreachable!()), 17);
+        assert_eq!(remembered(&text.replace("v1", "v2"), || 18), 18);
+        assert_eq!(remembered("short", || 1), 1);
+        assert_eq!(remembered("short", || 2), 2);
+    }
 
     #[test]
     fn test_token_estimator_exact() {

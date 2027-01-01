@@ -3,13 +3,16 @@
 //! Before the first mutating tool call of a turn, and again when the turn ends, the workspace is
 //! recorded as a git *tree object* using a temporary index. The user's index, branches and
 //! history are never touched. `/undo` restores the files a turn changed, skipping any that were
-//! modified since. Files ignored by git are not covered.
+//! modified since. Files ignored by git are not covered. Changes the user made during the turn
+//! cannot be told apart from those of commands the agent ran, so they are undone as well; the
+//! undone versions stay in the git tree named in the report.
 
+use crate::tools::worktree::git_command;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct Turn {
     before: String,
@@ -28,16 +31,17 @@ pub struct Checkpoints {
 pub struct UndoReport {
     pub label: String,
     pub restored: Vec<String>,
-    /// Changed again after the turn, so left alone.
+    /// Changed again after the turn, or a repository of its own, so left alone.
     pub skipped: Vec<String>,
+    /// Git tree with the files as they were before the undo.
+    pub undone: String,
 }
 
 impl Checkpoints {
     /// `None` when `workspace` is not inside a git repository.
     pub fn new(workspace: &Path) -> Option<Self> {
-        let out = Command::new("git")
+        let out = git_command(workspace)
             .args(["rev-parse", "--show-toplevel"])
-            .current_dir(workspace)
             .output()
             .ok()
             .filter(|o| o.status.success())?;
@@ -49,11 +53,10 @@ impl Checkpoints {
     }
 
     fn git(&self, index: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut child = Command::new("git")
+        let mut child = git_command(&self.repo_root)
             // Record and restore the exact bytes.
             .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args(args)
-            .current_dir(&self.repo_root)
             .env("GIT_INDEX_FILE", index)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -87,9 +90,8 @@ impl Checkpoints {
     fn snapshot(&self) -> Result<String> {
         let (_dir, index) = self.temp_index()?;
         // Starting from the real index lets git skip files it already knows are unchanged.
-        let real = Command::new("git")
+        let real = git_command(&self.repo_root)
             .args(["rev-parse", "--git-path", "index"])
-            .current_dir(&self.repo_root)
             .output()?;
         let real = self
             .repo_root
@@ -156,6 +158,7 @@ impl Checkpoints {
         let touched_since: HashSet<String> = self.changed(&turn.after, &now)?.into_iter().collect();
         let mut report = UndoReport {
             label: turn.label.clone(),
+            undone: turn.after.clone(),
             ..Default::default()
         };
 
@@ -168,16 +171,20 @@ impl Checkpoints {
             .collect();
         let mut restore = Vec::new();
         for path in self.changed(&turn.before, &turn.after)? {
-            if touched_since.contains(&path) {
+            let target = self.repo_root.join(&path);
+            // A repository inside this one is a single entry without its files.
+            if touched_since.contains(&path) || target.join(".git").exists() {
                 report.skipped.push(path);
                 continue;
             }
             if existed.contains(&path) {
                 restore.extend_from_slice(path.as_bytes());
                 restore.push(0);
-            } else {
-                std::fs::remove_file(self.repo_root.join(&path))
-                    .with_context(|| format!("Failed to remove '{path}'"))?;
+            } else if let Err(e) = std::fs::remove_file(&target) {
+                // The other files can still be restored.
+                tracing::warn!("Could not remove '{path}': {e}");
+                report.skipped.push(path);
+                continue;
             }
             report.restored.push(path);
         }
@@ -219,12 +226,32 @@ mod tests {
         assert!(!root.join("created.txt").exists());
         assert!(checkpoints.undo().unwrap().is_none());
 
-        let staged = Command::new("git")
+        let staged = git_command(root)
             .args(["diff", "--cached", "--name-only"])
-            .current_dir(root)
             .output()
             .unwrap();
         assert!(staged.stdout.is_empty(), "the user's index was touched");
+    }
+
+    #[test]
+    fn a_cloned_repository_does_not_stop_the_undo() {
+        let (_dir, root) = crate::tools::worktree_test_repo();
+        let git = |args: &[&str]| git_command(&root).args(args).output().unwrap();
+        std::fs::write(root.join("z.txt"), "before\n").unwrap();
+        let mut checkpoints = Checkpoints::new(&root).unwrap();
+        checkpoints.begin("clone").unwrap();
+        git(&["clone", "-q", ".", "vendor/lib"]);
+        std::fs::write(root.join("z.txt"), "agent\n").unwrap();
+        checkpoints.finish().unwrap();
+
+        let report = checkpoints.undo().unwrap().unwrap();
+        assert_eq!(report.restored, ["z.txt"]);
+        assert_eq!(report.skipped, ["vendor/lib"]);
+        let now = std::fs::read_to_string(root.join("z.txt")).unwrap();
+        assert_eq!(now, "before\n");
+        let undone = git(&["show", &format!("{}:z.txt", report.undone)]);
+        assert_eq!(String::from_utf8_lossy(&undone.stdout), "agent\n");
+        assert!(checkpoints.undo().unwrap().is_none());
     }
 
     #[test]

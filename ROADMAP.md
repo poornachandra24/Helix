@@ -1,16 +1,16 @@
 # Helix Project Roadmap
 
-This document outlines the short-term, mid-term, and long-term milestones for the Helix AI harness, focusing on developer extensibility, performance optimization, and robust observability.
+What exists and what may come next. Time frames are intentions, not promises.
 
 ---
 
 ## Completed Milestones & Capabilities
 
-*   **Offline Semantic Memory & Hybrid Retrieval**: Combined SQLite metadata with a 4-bit Lloyd-Max quantized SIMD vector index (`turbovec`) and offline ONNX `BAAI/bge-small-en-v1.5` embeddings (`fastembed`). Includes lexical FTS5 queries using Reciprocal Rank Fusion (RRF).
-*   **Dynamic MCP Hot-Reloading**: A polling-based file integrity monitor that watches `mcp_config.json` post-turn, safely shuts down obsolete server processes, registers updated schemas, and updates LLM capabilities.
-*   **WASM & Docker Sandboxing**: Secure, persistent code execution backends utilizing Docker tailing and WASI-metered runtimes with fuel limits.
+*   **Offline Semantic Memory & Hybrid Retrieval**: Notes from earlier sessions, found by keyword (SQLite FTS5) and by meaning (local `bge-small-en-v1.5` embeddings in a 4-bit `turbovec` index).
+*   **Dynamic MCP Hot-Reloading**: `mcp_config.json` is checked after each turn; on a change the servers are restarted and their tools updated.
+*   **WASM & Docker Sandboxing**: Commands in one container per session, and WebAssembly modules with a fuel limit.
 *   **BLAS Hardware Acceleration**: Static linking with OpenBLAS (Linux) and Accelerate framework (macOS) to speed up similarity calculations.
-*   **Session Post-Mortem Reflective Memory**: Automated background agent reflection summarization and index-serialization on session exit or clear.
+*   **Session Post-Mortem Reflective Memory**: The model writes a summary when a session ends or is cleared.
 
 ---
 
@@ -28,7 +28,7 @@ This document outlines the short-term, mid-term, and long-term milestones for th
 *   **Dynamic SLM-Based Context Compaction**: Omitted turns are summarized by the active model since the current development version. Next: use a small local model for it.
 
 ###  Long-Term (6+ Months): Concurrency & GPU Acceleration
-*   **Provider-Agnostic Heterogeneous Multi-Agent Orchestration**: *(Partly completed)* Parallel subagents with isolated copies exist (`swarm`), on one provider with an optional separate model. Next: support spawning concurrent, isolated child agents inside separate WASI sandboxes, utilizing smaller, specialized models or large models across heterogeneous providers (OpenAI, Anthropic, Ollama, Groq) to collaborate on sub-tasks. The orchestration engine dynamically handles task routing and communication, abstracting away model selection and provider configurations so the user can focus purely on task outcomes regardless of token consumption.
+*   **Provider-Agnostic Heterogeneous Multi-Agent Orchestration**: *(Partly completed)* Parallel subagents with isolated copies exist (`swarm`), on one provider with an optional separate model. Next: support spawning concurrent, isolated child agents inside separate WASI sandboxes, utilizing smaller, specialized models or large models across heterogeneous providers (OpenAI, Anthropic, Ollama, Groq) to collaborate on sub-tasks.
 *   **Semantic Knowledge Graph Index**: *(v1 Shipped)* Local user & workspace ontology (`src/memory/ontology.rs`) stored in SQLite (`ontology_entities`, `ontology_relations`) with provenance, superseding edges, explicit/pinned precedence, and `/ontology` REPL management.
-*   **Sandboxed Python Code Mode (`run_python`)**: *(Shipped)* Embedded Pydantic Monty (`monty v1.7.0`) bytecode VM with zero ambient OS/network access, strict resource limits, and controlled `read_file`/`list_dir` workspace callbacks.
+*   **Sandboxed Python Code Mode (`run_python`)**: *(Shipped)* Embedded Pydantic Monty (`monty v1.7.0`) interpreter without operating system or network access, with resource limits and controlled `read_file`/`list_dir` workspace callbacks.
 *   **GPU & Hardware Inference Acceleration**: Optimize ONNX runtime GPU execution providers for local embedding generation.

@@ -4,11 +4,16 @@ This document outlines the security architecture, the automated security checks 
 
 ## 1. Automated Security Gates (CI/CD)
 
-Every pull request and commit to the `main` branch undergoes automated security testing as part of our GitHub Actions workflow:
+Pull requests and commits to `main` are checked by GitHub Actions:
 
-* **Static Application Security Testing (SAST):** We use cargo lints and `clippy` to enforce memory safety and code quality rules.
-* **Dependency Audits:** We run `cargo audit` on every build to scan for known security vulnerabilities in all third-party crates defined in `Cargo.lock`.
-* **Vulnerability Scanning:** Dependency trees are checked for licensing violations and deprecations.
+* **Static Application Security Testing (SAST):** `clippy` runs with all warnings treated as errors. It finds common mistakes; it is not a dedicated security scanner.
+* **Dependency Audits:** `cargo audit` checks the crates in `Cargo.lock` for known vulnerabilities. Exceptions are listed with a reason in `.cargo/audit.toml`.
+
+* **Tests:** Unit tests and end-to-end tests run on Linux, macOS and Windows. A release is published only after they pass.
+* **Weekly Audit:** `cargo audit` also runs on a schedule and opens an issue for new advisories.
+* **Pinned Actions:** Third-party actions are pinned to a commit and get read-only access unless a job needs more.
+
+Pull requests that only touch Markdown files, `docs/` or the license skip these checks. Any change to a Rust file runs all of them. Helix has not had an independent security audit.
 
 ---
 
@@ -16,8 +21,8 @@ Every pull request and commit to the `main` branch undergoes automated security 
 
 To minimize the project's attack surface, Helix adheres to the following secure coding principles:
 
-* **Zero Unsafe Rust:** We do not allow `unsafe` blocks in Helix source code unless absolutely necessary and thoroughly reviewed by at least two core maintainers.
-* **Minimal Dependencies:** We deliberately audit and prune unused dependencies to prevent supply-chain attacks.
+* **Little Unsafe Rust:** `unsafe` is used only for a few calls to the C library in `src/lib.rs` and to set environment variables in tests. New uses need a reason and a review.
+* **Minimal Dependencies:** New dependencies need a reason, and unused ones are removed.
 * **Explicit Consent:** Every tool call passes one policy check (`src/tools/policy.rs`). Anything that changes something needs your approval, a standing rule or autonomous mode. A missing terminal is never taken as consent.
 
 ---
@@ -53,6 +58,8 @@ Rules have the form `tool` or `tool:pattern`, where `*` matches any text and the
 **MCP servers** run as you, outside any sandbox. A project's `mcp_config.json` is ignored until you approve its exact contents, and `--yes` does not count as approval. MCP tools ask before each call unless the server marks them read-only.
 
 **Prompt injection:** Files, command output and web pages may contain text meant to steer the model. The system prompt tells it to ignore such instructions, which helps but is not a guarantee. Use `docker` mode and keep approvals on for untrusted repositories. `AGENTS.md` and similar files are read as instructions by design.
+
+**Tracing** is off by default. When it is on, prompts, tool arguments and tool output are sent to Logfire. Known credential formats are masked first, as in the logs; everything else is sent as it is.
 
 **Local data:** The configuration file, session logs and summaries are readable by you only (`0600`). Logs are redacted for known credential formats before writing; unknown formats are kept as they are. Memory is separated by workspace.
 

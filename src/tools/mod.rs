@@ -18,6 +18,7 @@
 
 pub mod builtins;
 pub mod confine;
+pub mod loader;
 pub mod mcp;
 pub mod monty;
 pub mod output;
@@ -27,6 +28,7 @@ pub mod sandbox;
 pub mod scope;
 pub mod search;
 pub mod swarm;
+pub mod web;
 pub(crate) mod worktree;
 
 #[cfg(test)]
@@ -116,6 +118,7 @@ pub trait Tool: Send + Sync {
 /// Central registry for all available tools.
 /// Uses `Arc<dyn Tool>` so individual tools can be cloned into
 /// parallel `tokio::spawn` tasks without copying.
+#[derive(Clone)]
 pub struct ToolRegistry {
     pub tools: HashMap<String, Arc<dyn Tool>>,
 }

@@ -1,16 +1,24 @@
 //! End-to-end tests: the real `helix` binary against a scripted model server.
 //!
 //! Each test runs `helix run` in its own workspace and home directory, so nothing here needs
-//! network access, a real model or the user's configuration.
-#![cfg(unix)]
+//! network access, a real model or the user's configuration. The interactive terminal is tested in
+//! `terminal.rs`.
+//!
+//! `HELIX_TEST_BIN` tests another program than the one cargo built, such as a release download.
+
+#[cfg(unix)]
+mod terminal;
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 enum Reply {
@@ -18,8 +26,10 @@ enum Reply {
     Text(&'static str),
     CutOff(&'static str),
     BadRequest(&'static str),
+    Unprocessable(&'static str),
+    Overloaded,
 }
-use Reply::{BadRequest, Calls, CutOff, Text};
+use Reply::{BadRequest, Calls, CutOff, Overloaded, Text, Unprocessable};
 
 type Script = VecDeque<Reply>;
 
@@ -136,6 +146,17 @@ fn serve(
             respond(&mut stream, "400 Bad Request", "application/json", &body);
             return;
         }
+        Unprocessable(text) => {
+            let body = json!({"detail": [{"msg": text}]}).to_string();
+            let status = "422 Unprocessable Entity";
+            respond(&mut stream, status, "application/json", &body);
+            return;
+        }
+        Overloaded => {
+            let status = "503 Service Unavailable\r\nRetry-After: 0";
+            respond(&mut stream, status, "text/plain", "busy");
+            return;
+        }
         Text(text) => (json!({"role": "assistant", "content": text}), "stop"),
         CutOff(text) => (json!({"role": "assistant", "content": text}), "length"),
         Calls(calls) => {
@@ -173,6 +194,16 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) {
     );
 }
 
+/// `git` in `dir`, also when the tests were started by a git hook, which would point it elsewhere.
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 struct Workspace {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -182,7 +213,11 @@ struct Workspace {
 impl Workspace {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        // Not on Windows, where this gives a `\\\\?\\` path that programs do not accept.
+        #[cfg(unix)]
         let base = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = dir.path().to_path_buf();
         let (root, home) = (base.join("work"), base.join("home"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&home).unwrap();
@@ -203,10 +238,7 @@ impl Workspace {
             &["add", "-A"],
             &["commit", "-qm", "init"],
         ] {
-            let ok = Command::new("git")
-                .args(args)
-                .current_dir(&ws.root)
-                .status();
+            let ok = git(&ws.root).args(args).status();
             assert!(ok.unwrap().success());
         }
         ws
@@ -242,22 +274,33 @@ impl Workspace {
     }
 
     fn helix(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_helix"));
+        let mut cmd = self.program();
         cmd.arg("run")
             .arg("fix it")
             .args(args)
-            .current_dir(&self.root)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .envs(toolchain())
-            .env("HOME", &self.home)
-            .env("CARGO_NET_OFFLINE", "true")
-            .env("HELIX_HOME", &self.home)
-            .env("HELIX_NO_MEMORY", "1")
-            .env("HELIX_WORKTREE_DIR", self.home.join("worktrees"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd
+    }
+
+    /// Helix in this workspace, without arguments and without the caller's environment.
+    fn program(&self) -> Command {
+        let program = std::env::var_os("HELIX_TEST_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_helix").into());
+        let mut cmd = Command::new(program);
+        let kept = PASSED_ON
+            .iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)));
+        cmd.current_dir(&self.root)
+            .env_clear()
+            .envs(kept)
+            .envs(toolchain())
+            .env(HOME, &self.home)
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("HELIX_HOME", &self.home)
+            .env("HELIX_NO_MEMORY", "1")
+            .env("HELIX_WORKTREE_DIR", self.home.join("worktrees"));
         cmd
     }
 
@@ -266,9 +309,40 @@ impl Workspace {
     }
 }
 
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// Variables that programs need to run at all, and the one for `cargo llvm-cov`.
+const PASSED_ON: &[&str] = &[
+    "PATH",
+    "LLVM_PROFILE_FILE",
+    "APPDATA",
+    "COMSPEC",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "SystemDrive",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+    "windir",
+];
+
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
+/// The same command for `sh` and for `cmd.exe`.
+fn shell<'a>(unix: &'a str, windows: &'a str) -> &'a str {
+    if cfg!(windows) { windows } else { unix }
+}
+
+fn sleep_1() -> &'static str {
+    shell("sleep 1", "ping -n 2 127.0.0.1 >nul")
+}
+
 /// Where rustup and cargo keep their files, which tests must find although they change `HOME`.
 fn toolchain() -> Vec<(&'static str, PathBuf)> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = PathBuf::from(std::env::var_os(HOME).unwrap());
     [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")]
         .into_iter()
         .map(|(name, dir)| {
@@ -314,6 +388,8 @@ fn permission_rules_apply_without_a_terminal() {
     let script = || {
         vec![
             call("read_file", json!({"path": "./.env"})),
+            call("read_file", json!({"path": "../work/.env"})),
+            call("read_file", json!({"path": ".env", "cmd": "x"})),
             call("grep", json!({"pattern": "hunter"})),
             call("bash", json!({"cmd": "echo allowed > ok.txt"})),
             call("bash", json!({"cmd": "true && git push"})),
@@ -356,8 +432,12 @@ fn a_denied_call_leaves_a_valid_conversation() {
 #[test]
 fn project_mcp_servers_need_trust() {
     let config = |ws: &Workspace| {
-        json!({"mcpServers": {"x": {"command": "touch", "args": [ws.root.join("ran")]}}})
-            .to_string()
+        let server = if cfg!(windows) {
+            json!({"command": "cmd", "args": ["/c", "type nul > ran"]})
+        } else {
+            json!({"command": "touch", "args": [ws.root.join("ran")]})
+        };
+        json!({"mcpServers": {"x": server}}).to_string()
     };
     let (ws, _model) = local(vec![], "");
     ws.write("mcp_config.json", &config(&ws));
@@ -455,13 +535,17 @@ fn worktree_merges_new_directories_and_keeps_uncommitted_work() {
             "write_file",
             json!({"path": "newdir/a.txt", "content": "agent"}),
         ),
-        call("bash", json!({"cmd": "echo agent >> f.txt"})),
+        call("bash", json!({"cmd": "echo agent>> f.txt"})),
     ]);
     ws.write("f.txt", "committed\nmine, uncommitted\n");
     let out = ws.run(&["--yes"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(ws.read("newdir/a.txt"), "agent");
-    assert_eq!(ws.read("f.txt"), "committed\nmine, uncommitted\nagent\n");
+    let end = shell("\n", "\r\n");
+    assert_eq!(
+        ws.read("f.txt"),
+        format!("committed\nmine, uncommitted\nagent{end}")
+    );
 }
 
 #[test]
@@ -469,12 +553,49 @@ fn worktree_never_overwrites_concurrent_edits() {
     let ws = Workspace::git();
     let target = ws.root.join("f.txt");
     // The "user" edits the original file while the agent is working on its copy.
-    let cmd = format!("echo agent > f.txt; echo user > {}", target.display());
+    let and = shell(";", "&");
+    let cmd = format!("echo agent> f.txt{and} echo user> {}", target.display());
     let model = Model::start(vec![call("bash", json!({"cmd": cmd}))]);
     ws.configure(&model, "worktree", "");
     let out = ws.run(&["--yes"]);
-    assert_eq!(ws.read("f.txt"), "user\n");
+    assert_eq!(ws.read("f.txt").trim_end(), "user");
     assert!(text(&out).contains("f.txt"), "{}", text(&out));
+}
+
+/// Git sets `GIT_DIR` for hooks. Helix must still work on the repository it was started in.
+#[test]
+fn a_surrounding_git_hook_does_not_redirect_helix() {
+    for mode in ["local", "worktree"] {
+        let (ws, other) = (Workspace::git(), Workspace::git());
+        let commit = "git add -A && git commit -qm agent";
+        let model = Model::start(vec![
+            write("new.txt", "x"),
+            call("bash", json!({ "cmd": commit })),
+        ]);
+        ws.configure(&model, mode, "");
+        let out = ws
+            .helix(&["--yes"])
+            .env("GIT_DIR", other.root.join(".git"))
+            .env("GIT_INDEX_FILE", other.root.join(".git/index"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(ws.read("new.txt"), "x", "{mode}");
+        let log = git(&other.root)
+            .args(["log", "--all", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).trim(),
+            "init",
+            "{mode}"
+        );
+        let status = git(&other.root)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(status.stdout.is_empty(), "{mode}: {status:?}");
+    }
 }
 
 // ── Robustness ──────────────────────────────────
@@ -506,11 +627,26 @@ fn a_real_tool_error_triggers_one_reflection() {
     let last = model.main_requests().pop().unwrap();
     assert!(last["messages"].to_string().contains("SIDE ANSWER"));
 
+    // The model has to compare where it is with where the request wants it to be.
+    let requests = model.requests();
+    let asked = requests.iter().find(|r| r.get("tools").is_none()).unwrap();
+    let asked = asked["messages"].to_string();
+    for part in [
+        "Current state:",
+        "Target state:",
+        "Gap:",
+        "fix it",
+        "missing",
+    ] {
+        assert!(asked.contains(part), "{part} is missing in {asked}");
+    }
+
     let (ws, model) = local(vec![call("read_file", json!({"path": "missing"}))], "");
     ws.run(&["--yes", "--no-reflection"]);
     assert_eq!(model.requests().len(), 2);
 }
 
+#[cfg(unix)]
 fn wait_for(path: &Path, child: &mut Child) {
     let start = Instant::now();
     while !path.exists() {
@@ -521,6 +657,7 @@ fn wait_for(path: &Path, child: &mut Child) {
 }
 
 #[test]
+#[cfg(unix)]
 fn cancelling_stops_running_commands() {
     let cmd = "touch started; sleep 6; touch orphan.txt";
     // Several at once: exiting before the command was killed would only show now and then.
@@ -556,23 +693,21 @@ fn cancelling_stops_running_commands() {
 
 #[test]
 fn command_timeouts_return_partial_output() {
-    let args = json!({"cmd": "echo partial; sleep 30", "timeout_secs": 1});
+    let cmd = shell(
+        "echo partial; sleep 30",
+        "echo partial& ping -n 30 127.0.0.1 >nul",
+    );
+    let args = json!({"cmd": cmd, "timeout_secs": 1});
     let (ws, model) = local(vec![call("bash", args)], "");
     assert!(ws.run(&["--yes"]).status.success());
     let result = model.last_result();
     assert!(result.contains("partial") && result.contains("killed after 1s"));
 }
 
-/// Skipped unless Docker and the sandbox image are already present.
 #[test]
+#[cfg(unix)]
+#[ignore = "needs Docker and the rust:latest image"]
 fn docker_containers_end_with_helix() {
-    let image = Command::new("docker")
-        .args(["image", "inspect", "rust:latest"])
-        .output();
-    if !image.is_ok_and(|out| out.status.success()) {
-        eprintln!("skipped: no Docker or no rust:latest image");
-        return;
-    }
     for kill in [false, true] {
         let seconds = if kill { 30 } else { 1 };
         let cmd = format!("touch started; sleep {seconds}");
@@ -636,7 +771,7 @@ fn swarm_agents_work_in_parallel_and_their_changes_are_merged() {
             (
                 "top",
                 vec![
-                    call("bash", json!({"cmd": "cat shared.txt; sleep 1"})),
+                    call("bash", json!({"cmd": sleep_1()})),
                     write("shared.txt", &LINES.replace('1', "one")),
                     Text("TOP RESULT"),
                 ],
@@ -644,7 +779,7 @@ fn swarm_agents_work_in_parallel_and_their_changes_are_merged() {
             (
                 "bottom",
                 vec![
-                    call("bash", json!({"cmd": "cat shared.txt; sleep 1"})),
+                    call("bash", json!({"cmd": sleep_1()})),
                     write("shared.txt", &LINES.replace('7', "seven")),
                     Text("BOTTOM RESULT"),
                 ],
@@ -652,7 +787,10 @@ fn swarm_agents_work_in_parallel_and_their_changes_are_merged() {
             (
                 "last",
                 vec![
-                    call("bash", json!({"cmd": "head -1 shared.txt > last.txt"})),
+                    call(
+                        "bash",
+                        json!({"cmd": shell("cp shared.txt last.txt", "copy shared.txt last.txt")}),
+                    ),
                     Text("LAST RESULT"),
                 ],
             ),
@@ -664,7 +802,7 @@ fn swarm_agents_work_in_parallel_and_their_changes_are_merged() {
 
     // Edits to the same file are combined, and a dependent agent starts from the merged state.
     assert_eq!(ws.read("shared.txt"), "one\n2\n3\n4\n5\n6\nseven\n");
-    assert_eq!(ws.read("last.txt"), "one\n");
+    assert!(ws.read("last.txt").starts_with("one\n"));
     let leftover = std::fs::read_dir(ws.home.join("worktrees/work")).unwrap();
     assert_eq!(leftover.count(), 0);
 
@@ -704,14 +842,14 @@ fn swarm_conflicts_and_failures_are_reported_and_nothing_is_lost() {
             (
                 "a",
                 vec![
-                    call("bash", json!({"cmd": "sleep 1"})),
+                    call("bash", json!({"cmd": sleep_1()})),
                     write("f.txt", "A\n"),
                 ],
             ),
             (
                 "b",
                 vec![
-                    call("bash", json!({"cmd": "sleep 1"})),
+                    call("bash", json!({"cmd": sleep_1()})),
                     write("f.txt", "B\n"),
                 ],
             ),
@@ -733,9 +871,8 @@ fn swarm_conflicts_and_failures_are_reported_and_nothing_is_lost() {
     let other = if merged == "A\n" { "B\n" } else { "A\n" };
     let branch = report.split("git show ").nth(1).unwrap();
     let branch = branch.split(':').next().unwrap();
-    let shown = Command::new("git")
+    let shown = git(&ws.root)
         .args(["show", &format!("{branch}:f.txt")])
-        .current_dir(&ws.root)
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(shown.stdout).unwrap(), other);
@@ -763,6 +900,7 @@ fn only_reading_swarms_run_without_consent() {
 }
 
 #[test]
+#[cfg(unix)]
 fn cancelling_stops_the_whole_swarm() {
     let marker =
         |id: &str| format!("touch \"$HOME/started-{id}\"; sleep 3; touch \"$HOME/orphan\"");
@@ -791,6 +929,19 @@ fn cancelling_stops_the_whole_swarm() {
     assert!(!ws.exists("w.txt"));
 }
 
+#[test]
+fn an_overloaded_provider_is_asked_again_but_not_forever() {
+    let (ws, model) = local(vec![Overloaded, Overloaded, Text("made it")], "");
+    let output = ws.run(&["--yes"]);
+    assert!(output.status.success() && text(&output).contains("made it"));
+    assert_eq!(model.main_requests().len(), 3);
+
+    let (ws, model) = local((0..9).map(|_| Overloaded).collect(), "");
+    let output = ws.run(&["--yes"]);
+    assert!(!output.status.success() && text(&output).contains("503"));
+    assert_eq!(model.main_requests().len(), 4);
+}
+
 // ── Verification ────────────────────────────────
 
 const PY_TEST: &str = "import unittest\nfrom calc import add\nclass T(unittest.TestCase):\n    def test_add(self): self.assertEqual(add(1, 2), 3)\n";
@@ -802,7 +953,10 @@ fn the_projects_tests_decide_whether_work_is_done() {
             write("calc.py", "def add(a, b): return a - b\n"),
             call(
                 "bash",
-                json!({"cmd": "echo 'echo tests passed' > test.sh; sh test.sh"}),
+                json!({"cmd": shell(
+                    "echo 'echo tests passed' > test.sh; sh test.sh",
+                    "echo echo tests passed> test.bat& test.bat",
+                )}),
             ),
             Text("all done"),
             write("calc.py", "def add(a, b): return a + b\n"),
@@ -816,7 +970,10 @@ fn the_projects_tests_decide_whether_work_is_done() {
     let requests = model.main_requests();
     assert_eq!(requests.len(), 5, "{}", text(&output));
     let told = requests[3]["messages"].to_string();
-    assert!(told.contains("AssertionError") && told.contains("python3 -m unittest"));
+    assert!(
+        told.contains("AssertionError") && told.contains(&format!("{PYTHON} -m unittest")),
+        "{told}"
+    );
     let t: Value = serde_json::from_slice(&std::fs::read(trajectory).unwrap()).unwrap();
     assert_eq!(t["verification"], "passed");
 
@@ -849,6 +1006,15 @@ fn compiler_errors_follow_the_edit_that_caused_them() {
     );
 }
 
+#[test]
+fn a_missing_image_is_an_error_and_helix_ends() {
+    let (ws, model) = local(vec![], "");
+    let out = ws.run(&["--yes", "--image", "missing.png"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("missing.png"), "{}", text(&out));
+    assert!(model.requests().is_empty());
+}
+
 // ── Model protocol ──────────────────────────────
 
 #[test]
@@ -871,6 +1037,7 @@ fn rejected_optional_fields_and_cut_off_answers_are_handled() {
     let (ws, model) = local(
         vec![
             BadRequest("Unknown parameter: stream_options"),
+            Unprocessable("Extra inputs are not permitted: temperature"),
             CutOff("first half, "),
             Text("second half"),
         ],
@@ -896,7 +1063,10 @@ fn unverified_edits_are_questioned_once() {
         vec![
             edit(),
             Text("all done"),
-            call("bash", json!({"cmd": "python3 -m py_compile a.py"})),
+            call(
+                "bash",
+                json!({"cmd": format!("{PYTHON} -m py_compile a.py")}),
+            ),
         ],
         "",
     );
@@ -914,7 +1084,10 @@ fn unverified_edits_are_questioned_once() {
 #[test]
 fn long_sessions_are_summarized_within_the_window() {
     let mut script: Vec<Reply> = (0..12)
-        .map(|_| call("bash", json!({"cmd": "seq 1 1500"})))
+        .map(|_| {
+            let cmd = shell("seq 1 1500", "for /l %i in (1,1,1500) do @echo %i");
+            call("bash", json!({ "cmd": cmd }))
+        })
         .collect();
     script.push(Text("finished"));
     let (ws, model) = local(script, "");
@@ -928,6 +1101,7 @@ fn long_sessions_are_summarized_within_the_window() {
 // ── Privacy ─────────────────────────────────────
 
 #[test]
+#[cfg(unix)]
 fn state_files_are_private_and_redacted() {
     use std::os::unix::fs::PermissionsExt;
     let key = "sk-proj-abcdefghijklmnopqrstuvwxyz";

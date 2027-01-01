@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/poornachandra24/Helix/main/install.ps1 | i
 This downloads the native Windows MSVC binary, extracts it to `$HOME\.helix\bin\`, and appends the directory to your user `PATH` environment variable.
 
 ### Option C: Docker (Containerized Execution)
-To run Helix inside a secure container without installing binaries directly on your host machine:
+To run Helix in a container without installing it on your machine. Only the mounted directory is visible inside:
 
 **macOS & Linux:**
 ```bash
@@ -58,7 +58,7 @@ Before compiling, ensure you have the Rust toolchain installed.
     ```
 
 *   **Linux Dependencies (OpenBLAS & gfortran)**:
-    On Linux systems, similarity search operations are accelerated via static linking to OpenBLAS. Install the following libraries:
+    On Linux systems, similarity search uses OpenBLAS. Install the following libraries:
     ```bash
     # Ubuntu / Debian
     sudo apt-get update && sudo apt-get install -y libopenblas-dev gfortran
@@ -68,7 +68,7 @@ Before compiling, ensure you have the Rust toolchain installed.
     ```
 
 *   **macOS Dependencies**:
-    Helix utilizes Apple's native **Accelerate** framework for matrix math acceleration. No extra libraries are required.
+    Helix uses Apple's **Accelerate** framework. No extra libraries are required.
 
 ### 🔨 Compiling and Running
 1.  **Clone the Repository**:
@@ -146,13 +146,13 @@ Helix maintains configuration and indexing states under standard user directorie
 | **Windows** | `%APPDATA%\helix\helix\config\config.toml` | `%APPDATA%\helix\helix\data\` |
 
 ### Customizing active instructions (Skills)
-Store guidelines, style guides, or API specifications in markdown or plain-text files under the `skills/` subdirectory within the data directories listed above. These are automatically loaded at boot time.
+Store guidelines, style guides, or API specifications in markdown or plain-text files under the `skills/` subdirectory within the data directories listed above. Helix finds them at startup, and the model loads one when a task needs it.
 
 ---
 
 ## 📡 5. Enabling OpenTelemetry & Logfire Telemetry
 
-Helix includes built-in OpenTelemetry tracing backed by [Pydantic Logfire](https://pydantic.dev/logfire) to record agent turns, tool invocations, token counts, and training signals.
+Helix can send traces of turns, tool calls and token counts to [Pydantic Logfire](https://pydantic.dev/logfire). They contain your prompts and tool output; known credential formats are masked. Tracing is off by default.
 
 ### 1. In the REPL (Fastest)
 Start Helix and run:
@@ -180,4 +180,4 @@ export LOGFIRE_TOKEN="pylf_v1_us_your_token_here"
 helix run "Summarize recent commits" --yes --trace
 ```
 
-For full telemetry documentation, noise filtering details, and machine learning dataset extraction recipes, see [docs/telemetry.md](telemetry.md).
+For full telemetry documentation, including the recorded fields, see [docs/telemetry.md](telemetry.md).

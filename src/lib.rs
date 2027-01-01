@@ -1,38 +1,27 @@
 //! # Helix
 //!
-//! Helix is an open, general-purpose AI harness that you run on your own machine and can inspect.
-//! The language model is the agent; Helix is what it runs in: tools, permissions, sandboxes, context
-//! management, verification and a full record of what happened. It is also a library.
+//! Helix is an open AI harness. Bring any model; Helix runs it on your machine, checks its work and
+//! keeps a record of what it did. The model is the replaceable part. The harness is everything
+//! around it: tools, permissions, sandboxes, context management, verification and the record.
 //!
 //! ## System Architecture
 //!
 //! For a high-level visual flowchart of data ingestion, search routing, reasoning loops, and tool execution, see the [System Architecture diagram in the README](https://github.com/poornachandra24/Helix#system-architecture).
 //!
-//! ## Mathematical Foundations
+//! ## Search Techniques
 //!
 //! Semantic memory rests on two published techniques:
 //!
-//! ### 1. TurboQuant: Data-Oblivious Vector Quantization
-//! To compress vector indices in the [turbovec](https://github.com/RyanCodrai/turbovec) vector search library (created by Ryan Codrai) by up to 16x while preserving similarity rankings, dimensions are quantized
-//! using the TurboQuant algorithm first proposed in ["TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate" by Amir Zandieh et al. (Google Research, ICLR 2026)](https://openreview.net/forum?id=V2pWwM6xK4). Unlike traditional Product Quantization (PQ) which requires a k-means training phase to build a static codebook, TurboQuant is training-free, enabling immediate vector insertion and dynamic indexing. The mathematical transformation proceeds in three steps:
-//!
-//! 1. **Randomized Rotation**: The input vector <span class="math-inline">x \in \mathbb{R}^d</span> is rotated using a randomized Hadamard matrix <span class="math-inline">H_D = H \cdot D</span> (where <span class="math-inline">D</span> is a diagonal matrix with independent random signs <span class="math-inline">\pm 1</span>) to distribute the coordinate variance uniformly:
-//!
-//! ```math
-//! \tilde{x} = \frac{1}{\sqrt{d}} H D x
-//! ```
-//!
-//! 2. **Scalar Quantization**: The rotated vector components <span class="math-inline">\tilde{x}_i</span> are quantized to a <span class="math-inline">b</span>-bit width (e.g., <span class="math-inline">b=4</span> bits) using uniform scalar quantization.
-//!
-//! 3. **Quantized Johnson-Lindenstrauss (QJL) Residual Correction**: The residual error <span class="math-inline">e = \tilde{x} - Q(\tilde{x})</span> is projected onto a randomized 1-bit subspace to ensure unbiased inner product estimation:
-//!
-//! ```math
-//! \langle x, y \rangle \approx \langle Q(\tilde{x}), Q(\tilde{y}) \rangle + \frac{\pi}{2 \sqrt{d}} \langle \text{sgn}(A e_x), \text{sgn}(A e_y) \rangle
-//! ```
+//! ### 1. Quantized Vectors
+//! The [turbovec](https://github.com/RyanCodrai/turbovec) library by Ryan Codrai stores each
+//! embedding with 4 instead of 32 bits per dimension, about an eighth of the size. It follows the
+//! idea of [TurboQuant](https://openreview.net/forum?id=V2pWwM6xK4) (Zandieh et al.): a random
+//! rotation gives all coordinates a similar distribution, so that one fixed set of quantization
+//! levels fits them all and no training on the data is needed.
 //!
 //! ### 2. Hybrid Search via Reciprocal Rank Fusion (RRF)
-//! Lexical and semantic search scores are unified using Reciprocal Rank Fusion, avoiding scoring scale mismatches
-//! and prioritizing documents ranked highly by both models. This technique is adapted from the paper
+//! Keyword and vector results are combined by rank rather than by score, because their scores are
+//! not comparable. The method comes from the paper
 //! ["Reciprocal Rank Fusion out-performs Condorcet and individual algorithms" by Gordon Cormack et al. (University of Waterloo)](https://dl.acm.org/doi/10.1145/1571941.1572114):
 //!
 //! ```math
@@ -47,7 +36,7 @@
 //! ## Core Subsystems
 //!
 //! *   **`core`**: The execution engine, responsible for coordinating tool iterations, metric collection, context compaction, self-correction after failed tool calls, `/undo` checkpoints, and OpenTelemetry / Logfire tracing via `core::telemetry`.
-//! *   **`memory`**: The Helix Knowledge Engine, implementing a three-tier knowledge framework:
+//! *   **`memory`**: Local memory of earlier work, in three parts:
 //!     *   **Procedural Knowledge** — advice from the self-correction step after a failed tool call, kept in the conversation.
 //!     *   **Episodic Knowledge** — session history and post-mortem LLM-generated reflection summaries written to `<data_dir>/memory/sessions/`.
 //!     *   **Long-Term Knowledge** — hybrid retrieval combining quantized semantic vector search (`turbovec` 4-bit TurboQuant, SIMD cosine similarity with in-memory ONNX embedding cache) with lexical FTS5 BM25 full-text search in SQLite, fused via Reciprocal Rank Fusion (RRF).
@@ -60,7 +49,7 @@
 //! ---
 //!
 //! ## Installation & Setup
-//! Helix is fully supported across macOS, Linux, and Windows:
+//! Helix runs on macOS, Linux and Windows. Write confinement for commands exists on Linux only, and typing during a turn on Linux and macOS only.
 //!
 //! 1. **Compile and Run from Source**:
 //!    ```bash
@@ -68,7 +57,7 @@
 //!    cargo run --release
 //!    ```
 //! 2. **Script / Container Installation**:
-//!    For ready-to-use curl installers (macOS & Linux), PowerShell setups (Windows), or containerized deployments (Docker), please refer to the comprehensive [Installation Guide](https://github.com/poornachandra24/Helix/blob/main/docs/installation.md) or the repository `README.md`.
+//!    For ready-to-use curl installers (macOS & Linux), PowerShell setups (Windows), or containerized deployments (Docker), see the [Installation Guide](https://github.com/poornachandra24/Helix/blob/main/docs/installation.md) or the repository `README.md`.
 //!
 //! 3. **Config & Data Directories**:
 //!    *   **Linux**: Config is located at `~/.config/helix/config.toml`, database and custom skills under `~/.local/share/helix/`.
@@ -79,24 +68,23 @@
 //!
 //! ## Context Window Engineering
 //!
-//! Regardless of the complexity of memory retrieval, file systems, or external MCP servers, the intelligence
-//! and accuracy of Helix are entirely dictated by the exact contents of the LLM context window at the moment
-//! of each API call. The `core::context` module manages this with precision:
+//! A model only knows what is in its context window at the moment of a call. The `core::context`
+//! module decides what that is:
 //!
-//! *   **Token Estimation**: `tiktoken-rs` counts exact token consumption of system prompts, tool schemas, and conversation history before each request.
-//! *   **Response Headroom**: A dedicated output buffer (typically 4,096 tokens) is reserved so the model always has sufficient room to complete its chain-of-thought and tool call responses.
+//! *   **Token Estimation**: `tiktoken-rs` estimates the size of system prompt, tool schemas and history before each request. It uses an OpenAI tokenizer, so counts for other models are approximate.
+//! *   **Response Headroom**: A dedicated output buffer (typically 4,096 tokens) is reserved for the reply.
 //! *   **Compaction Algorithm**: When the history no longer fits, large outputs of older tool calls are shortened first. If that is not enough, the oldest messages are replaced by a model-written summary (or a mechanical digest if that call fails); the current request and latest results are always kept.
 //!
 //! See [docs/context_window_engineering.md](https://github.com/poornachandra24/Helix/blob/main/docs/context_window_engineering.md) for a detailed breakdown.
 //!
 //! ## Model Context Protocol (MCP) Support
 //!
-//! Helix natively supports the Model Context Protocol (MCP) via the `stdio` transport layer. There is a
-//! critical distinction between two stages of the tool lifecycle:
+//! Helix can use tools from MCP servers that run as local programs (`stdio`). A tool goes through two
+//! stages:
 //!
 //! *   **Registration**: On boot or hot-reload, Helix spawns MCP server subprocesses, performs the JSON-RPC
 //!     `tools/list` handshake, and wraps each discovered schema as a `dyn Tool` in the `ToolRegistry`.
-//!     At this stage tools are available to the system but have **zero token footprint** on the LLM.
+//!     At this stage tools are available to the system but use no tokens.
 //! *   **Context Window Injection**: At the start of each prompt turn, Helix serializes the allowed registered
 //!     tools into JSON Schema definitions and injects them into the `tools` array of the Chat Completion
 //!     payload. Once injected they **directly consume the active context window token budget**.
@@ -105,58 +93,41 @@
 //!
 //! ## OpenTelemetry Tracing & Small-Model Fine-Tuning
 //!
-//! Helix integrates native OpenTelemetry tracing backed by Pydantic Logfire (`core::telemetry`):
+//! Tracing is off by default. When enabled, `core::telemetry` sends OpenTelemetry spans, including
+//! prompts and tool output, to Pydantic Logfire:
 //!
-//! *   **Dynamic Exporter**: An asynchronous, Tokio-backed dynamic span processor routes finished
-//!     spans to Logfire endpoints without risking subscriber filter corruption.
-//! *   **High Signal-to-Noise Ratio**: A targeted per-layer filter suppresses high-frequency transport
-//!     noise (HTTP libraries, Tokio I/O, tokenizers), isolating high-value agent decision loops.
-//! *   **Fine-Tuning Dataset Schema**: Decision turns and tool spans are annotated with structured SFT/DPO
-//!     metadata (`dataset.is_training_signal`, `dataset.quality_tier`, `dataset.tools_used`,
-//!     `dataset.has_healer_retries`, and observation outputs), enabling downstream extraction of curated
-//!     trajectories for fine-tuning compact local models.
+//! *   **Dynamic Exporter**: A background task sends finished spans, so tracing can be switched on and
+//!     off while Helix runs.
+//! *   **Filter**: Spans of HTTP, I/O and tokenizer libraries are left out.
+//! *   **Dataset Labels**: Turns and tool calls carry labels (`dataset.is_training_signal`, `dataset.quality_tier`, `dataset.tools_used`,
+//!     `dataset.has_healer_retries`, and outputs) that help to select examples
+//!     for training a model.
 //!
 //! See [docs/telemetry.md](https://github.com/poornachandra24/Helix/blob/main/docs/telemetry.md) for full configuration details.
 //!
 //! ## Open Source Credits & Dependencies
 //!
-//! Helix is built on top of many incredible open-source libraries and crates from the Rust ecosystem:
+//! Helix builds on these open-source libraries, among others:
 //!
-//! *   **Semantic Indexing**: `fastembed` for local ONNX text embeddings, and [turbovec](https://github.com/RyanCodrai/turbovec) by Ryan Codrai for fast, memory-mapped vector search.
+//! *   **Semantic Indexing**: `fastembed` for local ONNX text embeddings, and [turbovec](https://github.com/RyanCodrai/turbovec) by Ryan Codrai for vector search.
 //! *   **Hybrid Semantic Memory**: `turbovec` quantized vectors + SQLite FTS5 lexical search + `fastembed` offline embeddings.
-//! *   **OpenTelemetry & Observability**: `opentelemetry`, `opentelemetry-otlp`, and `logfire` powering distributed tracing, structured SFT/DPO trajectory logging, and Logfire cloud dashboards.
+//! *   **OpenTelemetry & Observability**: `opentelemetry`, `opentelemetry-otlp`, and `logfire` for tracing.
 //! *   **Model Context Protocol (MCP)**: `rmcp` client capabilities for spawning context and tool servers.
-//! *   **WASM Sandboxing**: `wasmi` and `wasmi_wasi` for running secure, isolated WebAssembly client code.
+//! *   **WASM Sandboxing**: `wasmi` and `wasmi_wasi` for running WebAssembly modules.
 //! *   **Terminal UI Orchestration**: `crossterm` for cross-platform raw console support, `termimad` for Markdown rendering, `dialoguer` for interactive setups, and `comfy-table` for output alignment.
 //! *   **Async Runtime**: `tokio` and `reqwest` powering asynchronous network operations and API dispatch.
 //!
 //! ---
 //!
-//! ## Technical Roadmap
+//! ## Roadmap
 //!
-//! The following capabilities are under active research and development:
-//!
-//! ### Short-Term: Observability & Diagnostics
-//! *   **OTLP Tracing & Observability**: *(Completed in v0.5.0)* Native OpenTelemetry integration with Pydantic Logfire exporter and fine-tuning trajectory capture.
-//! *   **WASM Sandbox Resource Profiling**: Expose WASM guest execution resource statistics (fuel/gas consumed via `wasmi` and sandbox directory disk footprint) directly into the telemetry subscriber.
-//! *   **TUI Performance Overlay**: Add a lightweight, interactive terminal visualization showing real-time token budgets, memory retrieval quality scores, and tool execution cycles.
-//!
-//! ### Mid-Term (Next 3-6 Months): Multimodal & Developer Extensibility
-//! *   **Multimodal Input Support**: *(Completed)* Supports `.png`, `.jpg`, `.jpeg`, `.gif`, and `.webp` images via `--image <PATH>`, `read_image`, and `read_file`, with OpenAI Chat Completions `image_url` and Ollama native `images` payload drivers.
-//! *   **WASM/WASI Plugin SDK**: Develop a structured SDK and manifest format allowing developers to write custom tools in Rust, C, or Go, compile them to WebAssembly, and dynamically register them in the sandbox.
-//! *   **Dynamic SLM-Based Context Compaction**: Use a small local model, rather than the active one, to summarize omitted turns.
-//!
-//! ### Long-Term (6+ Months): Concurrency & GPU Acceleration
-//! *   **Provider-Agnostic Heterogeneous Multi-Agent Orchestration**: Spawn concurrent, isolated child agents inside separate WASI sandboxes across heterogeneous providers (OpenAI, Anthropic, Ollama, Groq) to collaborate on sub-tasks.
-//! *   **Semantic Knowledge Graph Index**: Transition from flat vector memories to a structured, local semantic knowledge graph capturing entities and relationships.
-//! *   **GPU & Hardware Inference Acceleration**: Optimize ONNX runtime GPU execution providers for local embedding generation.
+//! See [ROADMAP.md](https://github.com/poornachandra24/Helix/blob/main/ROADMAP.md).
 
 #![allow(clippy::missing_safety_doc)]
 
 pub mod cli;
 pub mod config;
 pub mod core;
-pub mod error;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 extern crate blas_src;

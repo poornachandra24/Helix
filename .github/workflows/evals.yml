@@ -1,0 +1,78 @@
+name: Weekly Evals with a Real Model
+
+# All other tests use a scripted model. This runs a few easy tasks with a small local one, to notice
+# when Helix and a real model stop working together. Results vary, so it does not block anything.
+on:
+  schedule:
+    - cron: '41 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Ollama model
+        default: granite4.1:3b
+      tasks:
+        description: Comma-separated task ids, or empty for all
+        default: off_by_one,mutable_default,new_function,config_edit
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MODEL: ${{ inputs.model || 'granite4.1:3b' }}
+  TASKS: ${{ github.event_name == 'schedule' && 'off_by_one,mutable_default,new_function,config_edit' || inputs.tasks }}
+
+jobs:
+  evals:
+    name: Run Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      ollama:
+        image: ollama/ollama:0.40.26
+        ports:
+          - 11434:11434
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Stable Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install OpenBLAS & gfortran
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopenblas-dev gfortran
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: evals
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Download Model
+        run: |
+          curl --fail --silent --show-error --max-time 1200 http://localhost:11434/api/pull \
+            -d "{\"model\": \"$MODEL\", \"stream\": false}"
+
+      - name: Run Tasks
+        shell: bash # with pipefail, so that a failure is not hidden by tee
+        run: |
+          python3 evals/run.py --model "$MODEL" --ollama ${TASKS:+--only "$TASKS"} \
+            --timeout 900 --keep eval-logs --out eval-results.json --min-solved 1 | tee results.txt
+
+      - name: Show Results
+        if: always()
+        run: |
+          { echo '```text'; cat results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload Results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evals
+          path: |
+            eval-results.json
+            eval-logs
