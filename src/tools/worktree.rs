@@ -762,7 +762,9 @@ pub(crate) mod tests {
     fn repositories_the_agent_cloned_are_merged() {
         let (_d, root) = repo();
         let wt = Worktree::create(&root).unwrap();
-        let source = root.to_string_lossy().into_owned();
+        // Git takes the canonical form of a Windows path for the address of a server.
+        let source = crate::tools::sandbox::plain(root.clone());
+        let source = source.to_string_lossy().into_owned();
         git(&wt.path(), &["clone", "-q", &source, "vendor/lib"]).unwrap();
         let report = wt.finish(true).unwrap();
         assert_eq!(report.applied, ["vendor/lib"]);
