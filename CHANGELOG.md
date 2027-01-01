@@ -55,6 +55,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 
 ### Fixed
 *   Sandbox containers and commands that kept running after Helix exited or was cancelled.
+*   The context window of local Ollama models was guessed instead of read from Ollama.
 *   Windows: commands with double quotes, checks after edits, and line endings in worktrees and `/undo`.
 *   Windows: the tests of Python projects were started with `python3`, which Windows does not have.
 *   Started from a git hook, Helix could work on the wrong repository.

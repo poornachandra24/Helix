@@ -185,70 +185,38 @@ impl AppConfig {
     }
 
     pub async fn resolve_best_provider(&self, client: &Client) -> Provider {
-        // 1. If active_provider is not "auto", try to get it.
         if self.active_provider != "auto"
             && let Some(p) = self
                 .providers
                 .iter()
                 .find(|p| p.name == self.active_provider)
         {
-            tracing::info!("Probing active provider '{}' ({})", p.name, p.base_url);
             if !check_provider_health(client, p).await {
                 tracing::warn!("Provider '{}' does not answer; trying it anyway", p.name);
             }
             return p.clone();
         }
 
-        // 2. We are in "auto" mode. Probe all configured providers to find the best online candidate.
-        let mut candidates = Vec::new();
-        for p in &self.providers {
-            tracing::info!("Probing candidate '{}' ({})", p.name, p.base_url);
-            if check_provider_health(client, p).await {
-                candidates.push(p.clone());
-            }
-        }
-
-        if candidates.is_empty() {
-            // Absolutely everything is offline, fall back to active_provider config if possible
-            if let Some(p) = self
-                .providers
-                .iter()
-                .find(|p| p.name == self.active_provider)
-            {
-                return p.clone();
-            }
-            if !self.providers.is_empty() {
-                return self.providers[0].clone();
-            }
-            // Absolute fallback template
-            return Provider {
-                name: "Ollama (Local)".to_string(),
-                base_url: "http://localhost:11434".to_string(),
-                api_key: None,
-                api_format: ApiFormat::OllamaNative,
-            };
-        }
-
-        // 3. Sort candidates: local (localhost/127.0.0.1) first, local LAN next, cloud last
-        candidates.sort_by_key(|p| {
-            let url = p.base_url.to_lowercase();
-            if url.contains("localhost") || url.contains("127.0.0.1") || url.contains("::1") {
-                0
-            } else if url.contains("192.168.") || url.contains("10.") || url.contains("172.16.") {
-                1
-            } else {
-                2
-            }
-        });
-
-        let chosen = candidates[0].clone();
-        tracing::info!("Routed requests to '{}' ({})", chosen.name, chosen.base_url);
-        chosen
-    }
-
-    /// Response headroom with fallback default.
-    pub fn effective_headroom(&self) -> usize {
-        self.response_headroom.unwrap_or(2048)
+        // "auto": the closest provider that answers. All are asked at once, as each may time out.
+        let answers = self
+            .providers
+            .iter()
+            .map(|p| check_provider_health(client, p));
+        let answers = futures_util::future::join_all(answers).await;
+        let chosen = self
+            .providers
+            .iter()
+            .zip(answers)
+            .filter(|(_, answered)| *answered)
+            .map(|(provider, _)| provider)
+            .min_by_key(|provider| distance(&provider.base_url))
+            .or(self.providers.first());
+        chosen.cloned().unwrap_or_else(|| Provider {
+            name: "Ollama (Local)".to_string(),
+            base_url: "http://localhost:11434".to_string(),
+            api_key: None,
+            api_format: ApiFormat::OllamaNative,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -488,6 +456,19 @@ pub fn load_config() -> Result<AppConfig> {
     setup::first_run()
 }
 
+/// 0 for this machine, 1 for the local network, 2 for everything else.
+fn distance(url: &str) -> u8 {
+    let host = reqwest::Url::parse(url).ok();
+    let host = host.as_ref().and_then(|url| url.host_str()).unwrap_or("");
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => 0,
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_private() => 1,
+        Err(_) if host == "localhost" => 0,
+        _ => 2,
+    }
+}
+
 /// Enough of a secret to recognize it.
 pub fn mask(secret: &str) -> String {
     let chars: Vec<char> = secret.chars().collect();
@@ -598,6 +579,31 @@ mod tests {
         assert_eq!(mask("short"), "***");
         assert_eq!(mask("abcd1234efgh"), "abcd***efgh");
         assert_eq!(mask("äöüß12345678"), "äöüß***5678");
+    }
+
+    #[test]
+    fn providers_are_ordered_by_distance() {
+        for url in [
+            "http://localhost:1/v1",
+            "http://127.0.0.1",
+            "http://[::1]:8000",
+        ] {
+            assert_eq!(distance(url), 0, "{url}");
+        }
+        for url in [
+            "http://192.168.1.2",
+            "http://10.0.0.1:1",
+            "http://172.20.0.1",
+        ] {
+            assert_eq!(distance(url), 1, "{url}");
+        }
+        for url in [
+            "https://api.example.com/v10.1",
+            "https://8.8.8.8",
+            "nonsense",
+        ] {
+            assert_eq!(distance(url), 2, "{url}");
+        }
     }
 
     fn overrides() -> Overrides {

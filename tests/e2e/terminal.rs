@@ -544,3 +544,83 @@ fn commands_and_sessions_are_completed() {
     t.press("\r");
     t.see("Switched to Mock / é");
 }
+
+const DOWN: &str = "\x1b[B";
+
+#[test]
+fn the_setup_menu_changes_and_saves_settings() {
+    let (ws, model) = local(vec![], "");
+    let config = || std::fs::read_to_string(ws.config_path()).unwrap();
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.send("/config");
+    let choose = |t: &mut Terminal, entry: usize, then: &str| {
+        t.see("Helix CLI Configuration Menu");
+        t.see("Exit configuration");
+        t.press(&DOWN.repeat(entry));
+        t.press("\r");
+        t.see(then);
+    };
+
+    choose(&mut t, 2, "Where should commands run?");
+    t.press(&format!("{DOWN}{DOWN}{DOWN}\r"));
+    t.see("Saved");
+    assert!(config().contains("sandbox_mode = \"worktree\""));
+
+    choose(&mut t, 3, "How much should the model reason?");
+    t.press(&format!("{DOWN}{DOWN}\r"));
+    t.see("Saved");
+    assert!(config().contains("thinking_level = \"medium\""));
+
+    choose(&mut t, 5, "Tokens kept for the answer");
+    t.press("\x15");
+    t.type_text("many\r");
+    t.see("is not a number");
+    choose(&mut t, 5, "Tokens kept for the answer");
+    t.type_text("\x15");
+    t.type_text("3000\r");
+    t.see("Saved");
+    assert!(config().contains("response_headroom = 3000"));
+
+    choose(&mut t, 0, "Base URL");
+    t.press("\r");
+    t.see("API Key");
+    t.press("\r");
+    t.see("Model Name");
+    t.press("\x15");
+    t.type_text("second\r");
+    t.see("Saved");
+
+    choose(&mut t, 7, "Switched to Mock / second");
+    t.see(PROMPT);
+    t.send("go on");
+    t.see(END_OF_TURN);
+    let request = &model.main_requests()[0];
+    assert_eq!(request["model"], "second");
+    assert!(!config().contains("api_key"));
+}
+
+#[test]
+fn the_first_start_asks_for_a_provider() {
+    let (ws, _model) = local(vec![], "");
+    std::fs::remove_file(ws.config_path()).unwrap();
+    let mut t = Terminal::open(&ws, &["config"]);
+    t.see("Helix setup");
+    t.see("Exit configuration");
+    t.press(&format!("{DOWN}\r"));
+    t.see("Choose a Provider Template");
+    t.press(&format!("{}\r", DOWN.repeat(7))); // vLLM, which needs no key
+    t.see("Base URL");
+    t.press("\x15");
+    t.type_text("http://127.0.0.1:1/v1\r");
+    t.see("API Key");
+    t.press("\r");
+    t.see("Model Name");
+    t.press("\r");
+    t.see("does not answer");
+    t.see("Exit configuration");
+    t.press(&format!("{}\r", DOWN.repeat(7)));
+    t.see("Current: vLLM (Local)");
+    let saved = std::fs::read_to_string(ws.config_path()).unwrap();
+    assert!(saved.contains("http://127.0.0.1:1/v1"));
+}

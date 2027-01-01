@@ -108,7 +108,7 @@ A thread reads the keyboard while a turn runs. Sent messages wait in a queue tha
 Helix keeps each request within the model's context window.
 
 *   **Token Estimate**: `tiktoken-rs` counts the system prompt, tool descriptions and history with OpenAI's `cl100k` tokenizer. For other models the count is approximate.
-*   **Response Headroom**: Part of the window (2,048 tokens by default) is kept free for the reply.
+*   **Response Headroom**: Part of the window (512 to 16,384 tokens, depending on the window and the reasoning level, unless you set `response_headroom`) is kept free for the reply.
 *   **Compaction**: Shortens old tool output first, then replaces the oldest messages with a summary. See [context_window_engineering.md](context_window_engineering.md).
 
 ---
