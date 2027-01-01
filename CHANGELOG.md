@@ -4,7 +4,7 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ---
 
-## [Unreleased]
+## [0.7.0](https://github.com/poornachandra24/Helix/compare/v0.6.0...v0.7.0) (2027-01-01)
 
 Helix is now described as what it is: an AI harness. You bring the model; Helix runs it on your machine, checks its work and keeps a record. This release adds swarms of parallel agents, verification, real permission rules and a new terminal interface.
 
