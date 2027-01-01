@@ -116,7 +116,7 @@ jobs:
           Compress-Archive -Path helix.exe, LICENSE, README.md -DestinationPath ../helix-${{ matrix.target }}.zip
           cd ..
           $hash = (Get-FileHash helix-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  helix-${{ matrix.target }}.zip" | Out-File -FilePath helix-${{ matrix.target }}.zip.sha256 -Encoding ascii
+          "$hash  helix-${{ matrix.target }}.zip`n" | Out-File -FilePath helix-${{ matrix.target }}.zip.sha256 -Encoding ascii -NoNewline
 
       - name: Record Where the Archive Was Built
         if: startsWith(github.ref, 'refs/tags/v')

@@ -1,12 +1,9 @@
 //! # Helix
 //!
-//! Helix is an open AI harness. Bring any model; Helix runs it on your machine, checks its work and
-//! keeps a record of what it did. The model is the replaceable part. The harness is everything
-//! around it: tools, permissions, sandboxes, context management, verification and the record.
+//! Helix is an open-source AI harness. It connects a language model to your files and terminal, asks
+//! before it changes anything, and runs your project's tests on the result.
 //!
-//! ## System Architecture
-//!
-//! For a high-level visual flowchart of data ingestion, search routing, reasoning loops, and tool execution, see the [System Architecture diagram in the README](https://github.com/poornachandra24/Helix#system-architecture).
+//! See the [README](https://github.com/poornachandra24/Helix#architecture) for a diagram.
 //!
 //! ## Search Techniques
 //!

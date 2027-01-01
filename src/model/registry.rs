@@ -190,33 +190,37 @@ const LOCAL_OLLAMA_WINDOW: usize = 16_384;
 
 /// Resolve the context window for the currently active model.
 pub async fn resolve_context_window(config: &AppConfig, client: &Client) -> usize {
-    let window = detect_context_window(config, client).await;
-    let is_local_ollama = config
+    if let Some(window) = config.context_window_override {
+        return window;
+    }
+    // The active provider may be "auto" or a name that is not configured, so the limit must depend
+    // on the provider that will really answer.
+    let named = config
         .providers
         .iter()
-        .find(|p| p.name == config.active_provider)
-        .is_some_and(|p| p.api_format == ApiFormat::OllamaNative)
-        && !config.active_model.ends_with("cloud");
-    if config.context_window_override.is_none() && is_local_ollama {
+        .find(|provider| provider.name == config.active_provider);
+    let provider = match named {
+        Some(provider) => provider.clone(),
+        None => config.resolve_best_provider(client).await,
+    };
+    let window = detect_context_window(&provider, &config.active_model, client).await;
+    let is_local_ollama =
+        provider.api_format == ApiFormat::OllamaNative && !config.active_model.ends_with("cloud");
+    if is_local_ollama {
         window.min(LOCAL_OLLAMA_WINDOW)
     } else {
         window
     }
 }
 
-async fn detect_context_window(config: &AppConfig, client: &Client) -> usize {
-    if let Some(window) = config.context_window_override {
-        return window;
-    }
-    let model = &config.active_model;
+async fn detect_context_window(provider: &Provider, model: &str, client: &Client) -> usize {
     if let Some(window) = lookup_known_model(model).or_else(|| parse_context_from_name(model)) {
         tracing::info!(window, model, "Context window known from the name");
         return window;
     }
-    let provider = config.resolve_best_provider(client).await;
     let told = match provider.api_format {
-        ApiFormat::OllamaNative => ask_ollama(&provider, model, client).await,
-        ApiFormat::OpenAiCompatible => ask_provider(&provider, model, client).await,
+        ApiFormat::OllamaNative => ask_ollama(provider, model, client).await,
+        ApiFormat::OpenAiCompatible => ask_provider(provider, model, client).await,
     };
     if let Some(window) = told {
         tracing::info!(
@@ -422,6 +426,32 @@ mod tests {
         };
         let window = resolve_context_window(&config, &build_lookup_client()).await;
         assert_eq!(window, 5_000);
+    }
+
+    /// A full window of 128k tokens takes more memory than most computers have free.
+    #[tokio::test]
+    async fn local_ollama_is_limited_however_it_was_chosen() {
+        let provider = |api_format| Provider {
+            name: "Ollama (Local)".into(),
+            base_url: "http://127.0.0.1:1".into(), // nothing answers here
+            api_key: None,
+            api_format,
+        };
+        let client = build_lookup_client();
+        for active in ["Ollama (Local)", "auto", "ollama"] {
+            let mut config = AppConfig {
+                providers: vec![provider(ApiFormat::OllamaNative)],
+                active_provider: active.into(),
+                active_model: "qwen2.5-coder:32b".into(),
+                ..AppConfig::default()
+            };
+            let window = resolve_context_window(&config, &client).await;
+            assert_eq!(window, LOCAL_OLLAMA_WINDOW, "{active}");
+
+            config.providers = vec![provider(ApiFormat::OpenAiCompatible)];
+            let window = resolve_context_window(&config, &client).await;
+            assert_eq!(window, 131_072, "{active}");
+        }
     }
 
     #[test]
