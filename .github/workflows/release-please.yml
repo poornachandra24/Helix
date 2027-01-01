@@ -26,14 +26,6 @@ jobs:
         with:
           release-type: rust
 
-      # Pull requests opened with GITHUB_TOKEN do not trigger other workflows, so start CI here.
-      - name: Check the Release Pull Request
-        if: steps.release.outputs.prs_created == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
-        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
-
       # Release Please publishes the release at once, without any program in it. Hide it, so that
       # installers keep using the previous one, until release.yml has built and tested the new one.
       # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so start that here.
@@ -46,3 +38,14 @@ jobs:
         run: |
           gh release edit "$TAG" --draft
           gh workflow run release.yml --ref "$TAG"
+
+      # Pull requests opened with GITHUB_TOKEN do not trigger other workflows, so start CI here.
+      - name: Check the Release Pull Request
+        if: steps.release.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Empty after a release. An expression that parses it would fail even if the step is skipped.
+          PR: ${{ steps.release.outputs.pr }}
+        run: |
+          branch="$(jq -er .headBranchName <<< "$PR")"
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"

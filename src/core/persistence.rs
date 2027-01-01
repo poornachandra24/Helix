@@ -246,9 +246,9 @@ fn redact_value(value: &mut Value) {
     }
 }
 
-/// Replace anything that looks like a credential, leaving all other text (including its
-/// whitespace) untouched.
-pub fn redact_secrets(text: &str) -> String {
+/// Replace credentials in a well-known format. These consist of letters, digits, `-` and `_` only,
+/// so unlike [`redact_secrets`] this cannot hide a part of a command from someone who approves it.
+pub fn redact_known_tokens(text: &str) -> String {
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -268,6 +268,15 @@ pub fn redact_secrets(text: &str) -> String {
         )
         .expect("valid pattern")
     });
+    TOKENS.replace_all(text, "[REDACTED_API_KEY]").into_owned()
+}
+
+/// Replace anything that looks like a credential, leaving all other text (including its
+/// whitespace) untouched.
+pub fn redact_secrets(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
     static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----")
             .expect("valid pattern")
@@ -297,7 +306,7 @@ pub fn redact_secrets(text: &str) -> String {
     });
 
     let text = PRIVATE_KEY.replace_all(text, "[REDACTED_PRIVATE_KEY]");
-    let text = TOKENS.replace_all(&text, "[REDACTED_API_KEY]");
+    let text = redact_known_tokens(&text);
     let text = HEADER.replace_all(&text, "${1}[REDACTED_CREDENTIALS]");
     let text = PARAMETER.replace_all(&text, "${1}[REDACTED_CREDENTIALS]");
     ASSIGNMENT

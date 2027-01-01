@@ -48,8 +48,8 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 ### Security
 *   **Traces no longer contain known credential formats.** Prompts and tool output sent to Logfire are masked like the session logs. Unknown formats are still sent, so leave tracing off for confidential work.
 *   Configuration, logs and summaries are readable by you only (`0600`), and more formats of tokens, headers and parameters are masked in them.
-*   Keys typed while a question appears cannot approve it, and approvals show the exact command without masking.
-*   Rules for paths apply however a path is written (`../project/.env`, absolute, `~/`), and unknown arguments of a call cannot get around them. Approving one exact command never approves others.
+*   Keys typed while a question appears cannot approve it, and approvals mask only well-known key formats, so that no part of a command is hidden.
+*   Rules for paths apply however a path is written (`../project/.env`, absolute, `~/`, `/workspace/.env` in Docker), and unknown arguments of a call cannot get around them. Approving one exact command never approves others.
 *   The question whether to trust a project's MCP servers also shows the environment variables they get.
 *   `run_python` may use at most 256 MB of memory.
 *   MCP tools ask before each call unless marked read-only, and cannot replace built-in tools.
@@ -67,7 +67,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   JSON examples in an answer were mistaken for tool calls, and words like "Error" in a file could abort a turn.
 *   Resumed sessions lost the answers to greetings.
 *   Session summaries and facts from `/ontology` were visible in other workspaces.
-*   Worktree mode and swarms lost changes to files ignored by git (such as `.env`), cloned repositories and executable bits.
+*   Worktree mode and swarms lost files ignored by git that the agent wrote, cloned repositories and executable bits. Commands in a copy can never delete or replace your own ignored files, such as `.env`.
 *   Two worktrees created at the same moment could get the same name.
 *   `/undo` stopped halfway if the turn had cloned a repository. It now also says how to get an undone version back.
 *   `helix run` hung instead of reporting an image that does not exist.

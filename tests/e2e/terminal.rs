@@ -383,11 +383,19 @@ fn subagents_use_the_model_that_was_switched_to() {
     let tasks = json!([{"id": "a", "task": "look", "writes": false}]);
     let (ws, model) = local(
         vec![
+            // Loading anything rebuilds the list of tools.
+            call(
+                "load_tool_or_skill",
+                json!({"name": "notes", "kind": "skill"}),
+            ),
             call("swarm", json!({"goal": "g", "tasks": tasks})),
             Text("Done."),
         ],
-        "[permissions]\nallow = [\"swarm\"]",
+        "[permissions]\nallow = [\"swarm\", \"load_tool_or_skill\"]",
     );
+    let skills = ws.home.join("data/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(skills.join("notes.md"), "Take notes.\n").unwrap();
     let mut t = Terminal::open(&ws, &[]);
     t.see(PROMPT);
     t.send("/use another-model");
@@ -398,6 +406,8 @@ fn subagents_use_the_model_that_was_switched_to() {
     let requests = model.requests();
     let subagent = requests.iter().find(|r| is_subagent(r)).unwrap();
     assert_eq!(subagent["model"], "another-model");
+    let loaded = Value::from(requests.clone()).to_string();
+    assert!(loaded.contains("Skill: notes"), "the skill was not loaded");
 }
 
 #[test]

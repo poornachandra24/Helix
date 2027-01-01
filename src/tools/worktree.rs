@@ -6,7 +6,7 @@
 //! automatic for that file and the worktree is kept so nothing is lost.
 
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -156,7 +156,7 @@ impl MergeReport {
             )
         } else {
             format!(
-                "Merged {} file(s). You also changed {}, so the agent's version was not applied. It is on branch '{branch}' in {dir}",
+                "Merged {} file(s). Your version was kept of: {}. The agent's is in {dir} (branch '{branch}')",
                 self.applied.len(),
                 self.conflicts.join(", "),
             )
@@ -178,6 +178,8 @@ pub struct Worktree {
     branch: String,
     baseline: String,
     ignored: IgnoredFiles,
+    /// Those that the agent wrote with the file tools.
+    written: BTreeSet<String>,
 }
 
 /// The time alone is not enough: some clocks only count microseconds, and projects with the same
@@ -235,6 +237,7 @@ impl Worktree {
             branch,
             baseline: String::new(),
             ignored: IgnoredFiles::new(),
+            written: BTreeSet::new(),
         };
         if let Err(e) = worktree.copy_working_state() {
             let _ = worktree.remove();
@@ -273,13 +276,16 @@ impl Worktree {
         self.commit_all("helix: starting point")?;
         self.baseline = git_line(&self.root, &["rev-parse", "HEAD"])?;
 
-        // Ignored files that builds commonly need.
+        // Ignored files that builds commonly need. Commands may clean them up or replace them in
+        // the copy, so only changes made with the file tools are merged.
         for file in [".env", "mcp_config.json", ".cargo/config.toml"] {
             let src = self.workspace_in(&self.repo_root).join(file);
             let dest = self.path().join(file);
             if src.is_file() && !dest.exists() {
                 copy_entry(&src, &dest)?;
-                self.remember_ignored(&dest);
+                if let Some(path) = self.ignored_path(&dest) {
+                    self.ignored.insert(path, fingerprint(&dest));
+                }
             }
         }
         #[cfg(unix)]
@@ -359,32 +365,58 @@ impl Worktree {
     /// Call before writing to `file` in the worktree. If git ignores it, git will not report the
     /// change, so what is there now is kept for the merge.
     pub(super) fn remember_ignored(&mut self, file: &Path) {
+        if let Some(path) = self.ignored_path(file) {
+            self.ignored
+                .entry(path.clone())
+                .or_insert_with(|| fingerprint(file));
+            self.written.insert(path);
+        }
+    }
+
+    /// The path of `file` in the repository, if git ignores it.
+    fn ignored_path(&self, file: &Path) -> Option<String> {
         let root = self.root.canonicalize().unwrap_or(self.root.clone());
         let relative = [self.root.as_path(), &super::sandbox::plain(root)]
             .iter()
             .find_map(|root| file.strip_prefix(root).ok().map(Path::to_path_buf));
-        let Some(path) = relative.map(|path| path.to_string_lossy().replace('\\', "/")) else {
-            return;
-        };
-        if !self.ignored.contains_key(&path)
-            && git(&self.root, &["check-ignore", "-q", "--", &path]).is_ok()
-        {
-            self.ignored.insert(path, fingerprint(file));
-        }
+        let path = relative?.to_string_lossy().replace('\\', "/");
+        let args = ["check-ignore", "-q", "--", &path];
+        git(&self.root, &args).is_ok().then_some(path)
     }
 
     /// Ignored files that were merged into this worktree from a copy of it.
     pub(super) fn adopt_ignored(&mut self, files: IgnoredFiles) {
         for (path, before) in files {
-            self.ignored.entry(path).or_insert(before);
+            self.ignored.entry(path.clone()).or_insert(before);
+            self.written.insert(path);
         }
     }
 
+    /// Deleted ones do not count: nothing could bring the user's file back.
     fn changed_ignored(&self) -> impl Iterator<Item = &String> {
         self.ignored
             .iter()
-            .filter(|(path, before)| fingerprint(&self.root.join(path)) != **before)
+            .filter(|(path, before)| {
+                let now = fingerprint(&self.root.join(path));
+                now.is_some() && now != **before
+            })
             .map(|(path, _)| path)
+    }
+
+    /// The topmost part of `path` that is a directory on one side and a file on the other.
+    fn changed_kind(&self, path: &str) -> Option<String> {
+        let mut part = PathBuf::new();
+        for component in Path::new(path).components() {
+            part.push(component);
+            let (theirs, ours) = (self.root.join(&part), self.repo_root.join(&part));
+            if theirs.symlink_metadata().is_ok()
+                && ours.symlink_metadata().is_ok()
+                && is_directory(&theirs) != is_directory(&ours)
+            {
+                return Some(part.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        None
     }
 
     /// Paths the agent changed since the start, including changes it committed itself.
@@ -409,7 +441,22 @@ impl Worktree {
     /// changes are combined if they do not overlap; otherwise the user's version stays.
     fn merge_back(&self) -> Result<MergeReport> {
         let mut report = MergeReport::default();
-        for path in self.changed_paths()? {
+        // Decided before anything is changed, so that no directory is merged halfway.
+        let changed: Vec<(String, Option<String>)> = self
+            .changed_paths()?
+            .into_iter()
+            .map(|path| {
+                let kind = self.changed_kind(&path);
+                (path, kind)
+            })
+            .collect();
+        for (path, changed_kind) in changed {
+            if let Some(whole) = changed_kind {
+                if !report.conflicts.contains(&whole) {
+                    report.conflicts.push(whole);
+                }
+                continue;
+            }
             let theirs = self.root.join(&path);
             let ours = self.repo_root.join(&path);
             // A repository that the agent cloned or created. Git lists it as one entry.
@@ -427,6 +474,10 @@ impl Worktree {
                 if self.carry_mode(&path, &theirs, &ours)? {
                     report.applied.push(path);
                 }
+                continue;
+            }
+            if self.ignored.contains_key(&path) && !self.written.contains(&path) {
+                report.conflicts.push(path);
                 continue;
             }
             let baseline = match self.ignored.get(&path) {
@@ -742,7 +793,7 @@ pub(crate) mod tests {
         std::fs::write(root.join(".env"), "A=1\n").unwrap();
         std::fs::write(root.join("mine.local"), "user\n").unwrap();
         let mut wt = Worktree::create(&root).unwrap();
-        // `.env` is known from the start, so changes made by commands count too.
+        wt.remember_ignored(&wt.path().join(".env"));
         std::fs::write(wt.path().join(".env"), "A=1\nB=2\n").unwrap();
         for name in ["new.local", "mine.local", "a.txt"] {
             let file = wt.path().join(name);
@@ -774,6 +825,45 @@ pub(crate) mod tests {
         let count = |name: &String| name.rsplit('-').next().unwrap().to_string();
         let counts: std::collections::HashSet<String> = names.iter().map(count).collect();
         assert_eq!(counts.len(), 1000, "must not depend on the clock");
+    }
+
+    #[test]
+    fn commands_cannot_delete_or_replace_ignored_files_of_the_user() {
+        let (_d, root) = repo();
+        std::fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(root.join(".env"), "KEY=mine\n").unwrap();
+
+        let mut wt = Worktree::create(&root).unwrap();
+        wt.remember_ignored(&wt.path().join(".env"));
+        git(&wt.path(), &["clean", "-fdxq"]).unwrap();
+        assert!(!wt.path().join(".env").exists());
+        assert!(wt.finish(true).unwrap().message().is_none());
+        assert_eq!(read(root.join(".env")), "KEY=mine\n");
+
+        let wt = Worktree::create(&root).unwrap();
+        std::fs::write(wt.path().join(".env"), "KEY=example\n").unwrap();
+        let report = wt.finish(true).unwrap();
+        assert!(report.message().unwrap().contains(".env"));
+        assert_eq!(read(root.join(".env")), "KEY=mine\n");
+        assert_eq!(read(report.kept.unwrap().1.join(".env")), "KEY=example\n");
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_file_is_one_conflict() {
+        let (_d, root) = repo();
+        let wt = Worktree::create(&root).unwrap();
+        let path = wt.path();
+        std::fs::remove_dir_all(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub"), "file\n").unwrap();
+        std::fs::remove_file(path.join("a.txt")).unwrap();
+        std::fs::create_dir(path.join("a.txt")).unwrap();
+        std::fs::write(path.join("a.txt/x"), "x\n").unwrap();
+        std::fs::write(path.join("b.txt"), "agent\n").unwrap();
+        let report = wt.finish(true).unwrap();
+        assert_eq!(report.applied, ["b.txt"]);
+        assert_eq!(report.conflicts, ["a.txt", "sub"]);
+        assert_eq!(read(root.join("a.txt")), "a1\n");
+        assert_eq!(read(root.join("sub/c.txt")), "c1\n");
     }
 
     #[test]

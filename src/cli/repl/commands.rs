@@ -18,6 +18,7 @@ use crate::core::persistence;
 use crate::core::prompt::{self, Surface};
 use crate::core::telemetry::TelemetryManager;
 use crate::memory::HelixMemoryEngine;
+use crate::tools::Tool;
 use crate::tools::policy;
 use crate::tools::swarm::SwarmTool;
 
@@ -294,8 +295,12 @@ impl Repl {
 
     /// Subagents use the same provider and model as the conversation.
     fn update_swarm(&mut self) {
-        let swarm = SwarmTool::new(self.config.clone(), self.sandbox.clone());
-        Arc::make_mut(&mut self.engine.tools).register(swarm);
+        let swarm: Arc<dyn Tool> =
+            Arc::new(SwarmTool::new(self.config.clone(), self.sandbox.clone()));
+        // The registry is rebuilt from `core_tools` whenever a skill or tool is loaded.
+        let name = swarm.name().to_string();
+        self.engine.core_tools.insert(name, swarm.clone());
+        Arc::make_mut(&mut self.engine.tools).register_arc(swarm);
     }
 
     async fn apply_config(&mut self) {

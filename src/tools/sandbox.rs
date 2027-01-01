@@ -165,9 +165,7 @@ fn container_is_running(name: &str) -> bool {
         .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
 }
 
-pub struct DockerSandbox {
-    container_workspace: String,
-}
+pub struct DockerSandbox {}
 
 impl Default for DockerSandbox {
     fn default() -> Self {
@@ -177,9 +175,7 @@ impl Default for DockerSandbox {
 
 impl DockerSandbox {
     pub fn new() -> Self {
-        Self {
-            container_workspace: "/workspace".to_string(),
-        }
+        Self {}
     }
 
     fn get_container_name(&self) -> String {
@@ -285,26 +281,8 @@ impl DockerSandbox {
 
     fn translate_path(&self, path: &str) -> Result<PathBuf> {
         let current_dir = std::env::current_dir()?;
-        let target = Path::new(path);
-
-        if target.is_absolute() && target.starts_with(&current_dir) {
-            return resolve_and_validate_path(&current_dir, path);
-        }
-
-        let path_str = path.replace('\\', "/");
-        let path_to_validate = if path_str.starts_with(&self.container_workspace) {
-            path_str
-                .strip_prefix(&self.container_workspace)
-                .unwrap_or(&path_str)
-                .to_string()
-        } else if path_str.starts_with('/') {
-            path_str.strip_prefix('/').unwrap_or(&path_str).to_string()
-        } else {
-            path.to_string()
-        };
-
-        let path_to_validate = path_to_validate.trim_start_matches('/').to_string();
-        resolve_and_validate_path(&current_dir, &path_to_validate)
+        let path = host_path(SandboxMode::Docker, &current_dir, path);
+        resolve_and_validate_path(&current_dir, &path)
     }
 }
 
@@ -401,13 +379,8 @@ impl WasmSandbox {
 
     fn translate_path(&self, path: &str) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.jail_dir)?;
-        let path_str = path.replace('\\', "/");
-        let path_to_validate = if path_str.starts_with('/') {
-            path_str.trim_start_matches('/').to_string()
-        } else {
-            path.to_string()
-        };
-        resolve_and_validate_path(&self.jail_dir, &path_to_validate)
+        let path = host_path(SandboxMode::Wasm, &self.jail_dir, path);
+        resolve_and_validate_path(&self.jail_dir, &path)
     }
 }
 
@@ -638,6 +611,7 @@ impl SharedSandbox {
     }
 
     pub fn set_mode(&self, mode: SandboxMode) {
+        super::policy::set_sandbox_mode(mode);
         if let Ok(mut w) = self.mode.write() {
             *w = mode;
         }
@@ -824,6 +798,23 @@ impl SandboxBackend for SharedSandbox {
     async fn list_dir(&self, path: &str, max_depth: usize) -> Result<String> {
         let backend = self.backend(false).await?;
         backend.list_dir(&self.map_path(path), max_depth).await
+    }
+}
+
+/// What a path inside a sandbox with its own file system means in `workspace`. Permission rules use
+/// this too, so that they see the file that will really be opened.
+pub(super) fn host_path(mode: SandboxMode, workspace: &Path, path: &str) -> String {
+    let inside = path.replace('\\', "/");
+    let inside = match mode {
+        SandboxMode::Docker if Path::new(path).starts_with(workspace) => return path.to_string(),
+        SandboxMode::Docker => inside.strip_prefix("/workspace").unwrap_or(&inside),
+        SandboxMode::Wasm => &inside,
+        _ => return path.to_string(),
+    };
+    if inside.starts_with('/') || inside.is_empty() {
+        inside.trim_start_matches('/').to_string()
+    } else {
+        path.strip_prefix("/workspace").unwrap_or(path).to_string()
     }
 }
 

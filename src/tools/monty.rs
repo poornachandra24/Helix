@@ -311,7 +311,8 @@ sum(nums)
     #[tokio::test]
     async fn a_script_cannot_use_up_the_memory() {
         let dir = TempDir::new().unwrap();
-        let tool = make_tool(dir.path());
+        // Slow computers must reach the memory limit first.
+        let tool = make_tool(dir.path()).with_max_duration(Duration::from_secs(60));
         for code in ["x = 'a' * 10**10", "x = [0]\nwhile True:\n    x = x + x\n"] {
             let error = tool.execute_python(code).await.unwrap_err().to_string();
             assert!(error.to_lowercase().contains("memory"), "{error}");

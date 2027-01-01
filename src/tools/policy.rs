@@ -18,6 +18,7 @@
 //! or URL), where `*` matches any text. For example `bash:cargo test*` or `write_file:src/*`.
 //! Paths may be relative to the workspace, absolute or start with `~/`.
 
+use super::sandbox::SandboxMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,11 +143,26 @@ pub fn register_workspace_copy(path: std::path::PathBuf) {
     }
 }
 
+static SANDBOX_MODE: RwLock<SandboxMode> = RwLock::new(SandboxMode::Local);
+
+/// Containers have their own paths for the files of the workspace.
+pub fn set_sandbox_mode(mode: SandboxMode) {
+    if let Ok(mut current) = SANDBOX_MODE.write() {
+        *current = mode;
+    }
+}
+
 /// Make a path absolute and resolve `.` and `..` in it.
 fn absolute(path: &str) -> PathBuf {
+    let mode = SANDBOX_MODE.read().map(|m| *m).unwrap_or_default();
+    absolute_in(mode, path)
+}
+
+fn absolute_in(mode: SandboxMode, path: &str) -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_default();
+    let path = super::sandbox::host_path(mode, &cwd, path.trim());
     let mut full = PathBuf::new();
-    for component in cwd.join(path.trim()).components() {
+    for component in cwd.join(path).components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -503,6 +519,24 @@ mod tests {
         }
         let other = subject_of("read_file", &json!({"path": "src/main.rs"}));
         assert!(!deny_matches("read_file:./.env", "read_file", &other));
+    }
+
+    #[test]
+    fn paths_in_a_container_are_the_files_of_the_workspace() {
+        let here = std::env::current_dir().unwrap();
+        for path in [
+            ".env",
+            "./.env",
+            "/workspace/.env",
+            "/workspace//x/../.env",
+            "/.env",
+            &here.join(".env").to_string_lossy(),
+        ] {
+            let found = absolute_in(SandboxMode::Docker, path);
+            assert_eq!(found, here.join(".env"), "{path}");
+        }
+        let found = absolute_in(SandboxMode::Wasm, "//.env");
+        assert_eq!(found, here.join(".env"));
     }
 
     #[test]
