@@ -304,6 +304,7 @@ fn extension(path: &str) -> &str {
 /// The tool itself is missing or not set up.
 fn is_toolchain_problem(output: &str) -> bool {
     output.contains("rustup could not choose a version")
+        || output.contains("is not recognized as an internal or external command")
         || output.contains("is not installed for the toolchain")
         || output.contains("no matching package named") && output.contains("offline")
 }

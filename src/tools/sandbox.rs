@@ -100,12 +100,7 @@ impl SandboxBackend for LocalSandbox {
             command.arg("-c").arg(cmd);
             command
         };
-        // cmd.exe cannot start in a path written as `\\?\C:\...`.
-        let dir = self.base_dir.to_string_lossy();
-        match dir.strip_prefix(r"\\?\") {
-            Some(plain) if cfg!(windows) && !plain.starts_with("UNC") => command.current_dir(plain),
-            _ => command.current_dir(&self.base_dir),
-        };
+        command.current_dir(plain(self.base_dir.clone()));
         // Python trusts a bytecode file if the source has the same size and second of change, which
         // edits by an agent can easily have.
         command.env("PYTHONDONTWRITEBYTECODE", "1");
@@ -670,7 +665,7 @@ impl SharedSandbox {
             SandboxMode::SSH => anyhow::bail!("SSH sandbox mode is not implemented yet"),
         };
         let root = self.root().await;
-        Ok((root.canonicalize().unwrap_or(root), target))
+        Ok((plain(root.canonicalize().unwrap_or(root)), target))
     }
 
     /// The directory whose files the user sees change.
@@ -806,6 +801,15 @@ impl SandboxBackend for SharedSandbox {
     }
 }
 
+/// Windows writes canonical paths as `\\?\C:\...`, which `cmd.exe` cannot start in and which never
+/// compares equal to the usual form.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// Resolve `user_path` inside `base_dir`, following symlinks, and refuse anything outside it.
 /// This is containment, not consent: no approval setting relaxes it.
 pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
@@ -841,15 +845,7 @@ pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<Pat
         )
     })?;
 
-    #[cfg(target_os = "windows")]
-    let canonical_base = {
-        let base_str = canonical_base.to_string_lossy();
-        if let Some(stripped) = base_str.strip_prefix(r#"\\?\"#) {
-            PathBuf::from(stripped)
-        } else {
-            canonical_base
-        }
-    };
+    let canonical_base = plain(canonical_base);
 
     // Canonicalize target (handling non-existing suffix components)
     let canonical_target = if normalized.exists() {
@@ -877,15 +873,7 @@ pub fn resolve_and_validate_path(base_dir: &Path, user_path: &str) -> Result<Pat
         }
     };
 
-    #[cfg(target_os = "windows")]
-    let canonical_target = {
-        let target_str = canonical_target.to_string_lossy();
-        if let Some(stripped) = target_str.strip_prefix(r#"\\?\"#) {
-            PathBuf::from(stripped)
-        } else {
-            canonical_target
-        }
-    };
+    let canonical_target = plain(canonical_target);
 
     if !canonical_target.starts_with(&canonical_base) {
         anyhow::bail!(

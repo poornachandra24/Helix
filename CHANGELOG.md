@@ -71,6 +71,7 @@ All notable changes to the Helix project will be documented in this file. The fo
 ### Fixed (harness)
 *   Docker sandbox containers kept running after Helix exited.
 *   A command could keep running after a headless run was cancelled.
+*   Windows: commands containing double quotes, and line endings in worktrees and `/undo`.
 *   Crash when typing after a non-ASCII character.
 *   Crash when previewing edits with multi-byte characters.
 *   Subagents sent tool results in an invalid message format.
