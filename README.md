@@ -57,7 +57,7 @@ Two separate questions decide what the agent can do:
 
 ## Key Capabilities
 
-- **Quantized Semantic Memory Index**: Combines SQLite metadata with a 4-bit TurboQuant vector index (`turbovec`) and offline ONNX `BAAI/bge-small-en-v1.5` embeddings (`fastembed`). Baseline memory footprint is ~227 MiB RSS, scaling at ~3.2 MiB per 100k memories (see [docs/memory_architecture.md](docs/memory_architecture.md)).
+- **Quantized Semantic Memory Index**: Combines SQLite metadata with a 4-bit TurboQuant vector index (`turbovec`) and offline ONNX `BAAI/bge-small-en-v1.5` embeddings (`fastembed`). Helix needs about 60 MB of memory at the prompt and about 225 MB while the embedding model is in use (see [docs/memory_architecture.md](docs/memory_architecture.md)).
 - **Project Instructions**: `AGENTS.md` (or `.agents.md`, `HELIX.md`, `CLAUDE.md`) files from the repository root down to the current directory are added to the system prompt, after your personal `AGENTS.md` in the config directory.
 - **Swarm**: The agent can split a large task among parallel subagents, each with its own context window and its own copy of the repository (see [Swarm](#swarm)).
 - **Real Verification**: After an edit the changed files are compiled or parsed, and errors go straight back to the model. Headless runs finish by running the project's tests; failures are sent back up to three times. See [Verification](#verification).

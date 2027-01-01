@@ -100,7 +100,12 @@ impl SandboxBackend for LocalSandbox {
             command.arg("-c").arg(cmd);
             command
         };
-        command.current_dir(&self.base_dir);
+        // cmd.exe cannot start in a path written as `\\?\C:\...`.
+        let dir = self.base_dir.to_string_lossy();
+        match dir.strip_prefix(r"\\?\") {
+            Some(plain) if cfg!(windows) && !plain.starts_with("UNC") => command.current_dir(plain),
+            _ => command.current_dir(&self.base_dir),
+        };
         // Python trusts a bytecode file if the source has the same size and second of change, which
         // edits by an agent can easily have.
         command.env("PYTHONDONTWRITEBYTECODE", "1");

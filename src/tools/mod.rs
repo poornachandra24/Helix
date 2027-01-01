@@ -13,6 +13,7 @@
 //! - [`scope`]: How a running tool reports progress, tokens and changed files to its turn.
 //! - [`search`]: `grep` and `glob` over the workspace.
 //! - [`swarm`]: Subagents that work in parallel, each with its own context and copy of the files.
+//! - [`process`]: Runs shell commands that can always be stopped.
 //! - [`sandbox`]: Runtime environments to execute commands safely in isolated containers or WASM runtimes.
 
 pub mod builtins;
@@ -21,7 +22,7 @@ pub mod mcp;
 pub mod monty;
 pub mod output;
 pub mod policy;
-mod process;
+pub mod process;
 pub mod sandbox;
 pub mod scope;
 pub mod search;

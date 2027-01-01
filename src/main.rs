@@ -316,6 +316,7 @@ async fn run() -> Result<()> {
         telemetry.shutdown().await;
     }
 
+    helix::tools::process::kill_all();
     if !succeeded {
         std::process::exit(1);
     }

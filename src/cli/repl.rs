@@ -2383,6 +2383,7 @@ fn exit_gracefully(engine: &engine::Engine, start_time: chrono::DateTime<Local>)
         telemetry.shutdown_sync();
     }
 
+    crate::tools::process::kill_all();
     std::process::exit(0);
 }
 

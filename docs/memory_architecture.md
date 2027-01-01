@@ -79,7 +79,7 @@ graph TD
     subgraph Insertion Phase
         NewText[New Text Snippet] --> InsertSQLite[Insert metadata row in SQLite]
         InsertSQLite --> NewID[Retrieve generated row ID]
-        NewText --> EmbedModelInsert[fastembed: BAAI/bge-small-en-v1.5]
+        NewID -.->|at the next search| EmbedModelInsert[fastembed: BAAI/bge-small-en-v1.5]
         EmbedModelInsert --> Vector[384 float vector]
         Vector & NewID --> AddIndex[turbovec: add_with_ids]
         AddIndex --> Persist[Serialize index to .tvim]
@@ -155,11 +155,8 @@ sequenceDiagram
     activate Memory
     Memory->>SQLite: Insert metadata & index in FTS5 table
     SQLite-->>Memory: row_id
-    Memory->>BGE: embed(summary_text)
-    BGE-->>Memory: embedding vector
-    Memory->>TVec: add_with_ids(vector, row_id)
-    Memory->>Memory: Persist turbovec index (.tvim) & SQLite DB (.db) to disk
     Memory-->>Engine: Ok(())
+    Note over Memory,TVec: The next search embeds the text and adds it to the turbovec index
     deactivate Memory
     deactivate Engine
 ```
@@ -176,40 +173,32 @@ The same text can be embedded several times in a session, and each ONNX evaluati
 
 ---
 
-## 6. Memory Footprint and Resource Verification
+## 6. Memory Footprint
 
-Helix is optimized to maintain a highly compact memory profile suitable for resource-constrained environments (such as a 256 MiB container limit).
+Measured with the release build on Linux x86_64 (8 cores), as resident memory (RSS) of an interactive session:
 
-### 📊 Resource Baseline and Scaling Profile
-
-| Component | Approx. Memory (RSS) | Description / Impact |
+| Situation | Before 0.7.0 | 0.7.0 |
 |---|---|---|
-| **Static Binary & Runtime** | ~5–9 MiB | Compiled release executable and mapped system libraries (`libc`, `libpthread`). |
-| **ONNX Runtime Engine** | ~15–20 MiB | Shared libraries and thread-pool execution structures. |
-| **FastEmbed (BGE-small-v1.5)** | ~45–50 MiB | ONNX weights mapped into physical memory. |
-| **Active Runtime Engine (RSS)** | **~227 MiB** | Measured resident set size of the process on startup with 17 active threads. |
-| **Quantized Index (turbovec)** | **~3.2 MiB** per 100k vectors | 4-bit quantization reduces 384-dim float vectors to just 24 bytes each. |
-| **Metadata Cache (SQLite)** | **~0.5 MiB** per 100k rows | SQL database pages storing prompt snippets and workspace links. |
+| At the prompt | 251 MB | **59 MB** |
+| After the first turn in a new project | 257 MB | **61 MB** |
+| While the embedding model is loaded | 257 MB | 224 MB |
+| Two minutes after its last use | 257 MB | **89 MB** |
+| Loaded again after that | 257 MB | 228 MB |
+| With `HELIX_NO_MEMORY=1` | 58 MB | 59 MB |
+| Time until the prompt appears | 1.4 s | 0.4 s |
+| Size of the program | 78 MB | 61 MB |
 
-### 🔍 Thread Pool Scaling & RSS Explanation
-Upon startup, Helix initializes **17 OS threads**. This is driven by ONNX Runtime (`ort` via `fastembed-rs`) configuring its parallel tensor execution pool to match the host machine's logical core count. 
-While the raw model files on disk occupy only ~45–50 MiB, the total resident set size (VmRSS) baseline is ~227 MiB. This baseline includes:
-1. ONNX pre-allocated tensor arenas.
-2. Thread stacks (active pages).
-3. Glibc memory allocation arenas.
-4. Mapped shared object (.so) segments.
+The peak while the model loads is about 255 to 265 MB. Use `--no-memory` in containers with a 256 MB limit.
 
-### 🛠️ Empirical Verification
-To verify this memory footprint directly on a running Linux instance:
+*   **Model**: The embedding model and ONNX Runtime take about 165 MB. They are loaded on a background thread when a project with saved memories is opened or searched, and dropped after two idle minutes. New memories are saved without the model and get their vector at the next search. If the model is missing or still loading, search uses keywords only.
+*   **On disk**: One copy of the model (128 MB) in `<data_dir>/models` serves all projects. Set `FASTEMBED_CACHE_DIR` or `HF_HOME` to keep it elsewhere. Earlier versions stored a copy in `.fastembed_cache` in every project; these can be deleted.
+*   **Index**: A 384-dimensional vector takes about 200 bytes with 4-bit quantization, so 100,000 memories need roughly 20 MB.
+*   **Allocator**: glibc is told to return large blocks at once. Without that, loading the model again raised the total to 359 MB.
+
+To measure a running session:
 
 ```bash
-# Start Helix in the background, run status, and exit
-(echo "/status"; sleep 5; echo "/exit") | ./target/release/helix &
-PID=$!
-sleep 1.5
-
-# Check RSS, virtual size, and thread counts
-cat /proc/$PID/status | grep -E "VmRSS|VmSize|VmPeak|Threads"
+grep -E "VmRSS|VmHWM|Threads" /proc/$(pgrep -x helix)/status
 ```
 
 ---

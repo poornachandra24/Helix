@@ -7,7 +7,7 @@ Welcome to the Helix developer documentation. This directory contains detailed a
 1.  **[Local Semantic Memory Architecture](memory_architecture.md)**
     *   Details the dual-store setup combining SQLite (metadata) and a 4-bit TurboQuant quantized vector index (`turbovec`).
     *   Includes data flow, initialization, retrieval, and turn-committing flowcharts and sequence diagrams.
-    *   Contains memory footprint profiles (baseline ~227 MiB RSS), thread pool resource allocation analysis, and verification commands.
+    *   Contains measured memory use and how to check it.
 
 2.  **[Model Context Protocol (MCP) Client Subsystem](mcp_integration.md)**
     *   Explains how external tool servers are dynamically loaded at runtime via standard stdin/stdout JSON-RPC pipes.

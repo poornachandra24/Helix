@@ -38,7 +38,7 @@ All notable changes to the Helix project will be documented in this file. The fo
 *   **Typing cannot approve a call**: A prompt that appears while you type ignores keys until you pause.
 
 ### Changed (behaviour)
-*   **The embedding model is loaded only when needed**, in the background, and dropped after two idle minutes. All projects share one copy in the data directory; before, each project got a 128 MB `.fastembed_cache`, which can be deleted.
+*   **The embedding model is loaded only when needed**, in the background, and dropped after two idle minutes. Helix uses 59 MB at the prompt instead of 251 MB. All projects share one copy in the data directory; before, each project got a 128 MB `.fastembed_cache`, which can be deleted.
 *   **Semantic memory works without its model** by searching for keywords.
 *   **Worktree mode** starts from uncommitted and untracked files, merges new directories, never overwrites files changed meanwhile, and is no longer switched off depending on words in the prompt.
 *   **Tool results carry a status**. Words like "Error" or "User denied" in a file no longer abort a turn or trigger self-correction.
@@ -70,6 +70,7 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ### Fixed (harness)
 *   Docker sandbox containers kept running after Helix exited.
+*   A command could keep running after a headless run was cancelled.
 *   Crash when typing after a non-ASCII character.
 *   Crash when previewing edits with multi-byte characters.
 *   Subagents sent tool results in an invalid message format.

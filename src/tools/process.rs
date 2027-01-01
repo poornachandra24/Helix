@@ -5,9 +5,10 @@
 
 use super::sandbox::CommandResult;
 use anyhow::Result;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -17,26 +18,61 @@ const MAX_CAPTURE: usize = 8 * 1024 * 1024;
 /// How long to wait for pipes held open by background children once the shell has exited.
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
+/// Commands that are running now.
+static RUNNING: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+fn running() -> MutexGuard<'static, BTreeSet<u32>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Kill every running command. Cancelled tasks are cleaned up in the background, which the end of
+/// the process would cut short, so call this before exiting.
+pub fn kill_all() {
+    for pid in std::mem::take(&mut *running()) {
+        kill_group(pid);
+    }
+}
+
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -KILL -{pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 struct GroupKiller(Option<u32>);
 
 impl GroupKiller {
+    fn new(pid: Option<u32>) -> Self {
+        running().extend(pid);
+        Self(pid)
+    }
+
     fn kill(&mut self) {
-        let Some(pid) = self.0.take() else { return };
-        #[cfg(unix)]
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("kill -KILL -{pid}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        #[cfg(windows)]
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Not in the list: already killed, and the number may belong to another process by now.
+        if let Some(pid) = self.0.take()
+            && running().remove(&pid)
+        {
+            kill_group(pid);
+        }
+    }
+
+    /// The command ended by itself.
+    fn release(&mut self) {
+        if let Some(pid) = self.0.take() {
+            running().remove(&pid);
+        }
     }
 }
 
@@ -100,7 +136,7 @@ pub async fn run(
         Some(bounds) => super::confine::spawn(&mut command, &bounds.dir, &bounds.extra)?,
         None => command.spawn()?,
     };
-    let mut group = GroupKiller(child.id());
+    let mut group = GroupKiller::new(child.id());
     let (stdout, out_task) = capture(child.stdout.take());
     let (stderr, err_task) = capture(child.stderr.take());
 
@@ -111,7 +147,7 @@ pub async fn run(
         let _ = child.wait().await;
     } else {
         // The shell finished by itself; leave servers it deliberately put in the background.
-        group.0 = None;
+        group.release();
     }
     let drain = async {
         let _ = out_task.await;
