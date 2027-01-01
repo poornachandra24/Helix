@@ -79,7 +79,7 @@ Helix looks for an `mcp_config.json` configuration file in the following order o
 2.  **Global Config Directory**: `~/.config/helix/mcp_config.json` on Linux (`~/Library/Preferences/com.helix.helix/mcp_config.json` on macOS)
 
 ### Trust
-A project's `./mcp_config.json` starts programs chosen by whoever wrote the repository. Helix shows its commands and asks before using it, and asks again whenever the file changes. Until you approve it, the global configuration is used. In scripts, pass `--trust-project-mcp` (or set `HELIX_TRUST_PROJECT_MCP=1`); `--yes` is not enough.
+A project's `./mcp_config.json` starts programs chosen by whoever wrote the repository. Helix shows its commands and environment variables and asks before using it, and asks again whenever the file changes. Until you approve it, the global configuration is used. In scripts, pass `--trust-project-mcp` (or set `HELIX_TRUST_PROJECT_MCP=1`); `--yes` is not enough.
 
 ### Example `mcp_config.json`
 

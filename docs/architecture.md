@@ -67,7 +67,7 @@ This happens only after failures, not after every step, to save model calls. Dis
 ### Verification (`verify.rs`)
 *   **After an edit** the changed files are checked: `cargo check`, `go vet` or `tsc` for projects, a parser for Python, JavaScript, shell, JSON and TOML. Errors are appended to the result of the edit.
 *   **At the end of a turn** that changed code, the project's tests run in headless mode, or whenever `[verify] command` is set. Failures go back to the model, up to three times.
-*   **The test command is chosen when the turn starts**, so the model cannot swap it for an easier one.
+*   **The test commands are chosen when the turn starts**, one per language, so the model cannot swap them for easier ones. The turn only counts as `passed` if the tests of every changed language ran and passed.
 *   **Commands the model runs** count as a check only if their exit code means something: `cargo test | tail` or `pytest || true` do not.
 
 The outcome is recorded as `not_needed`, `unverified`, `passed` or `failed`.
@@ -96,7 +96,7 @@ The `swarm` tool takes a goal and a list of tasks with a role (`explore` or `edi
 `TurnScope` (`scope.rs`) carries progress lines, token usage and changed files from subagents to the turn that started them.
 
 ### Undo
-Before the first call of a turn that may change something, and again after it, the workspace is recorded as a git tree through a temporary index (`checkpoint.rs`). `/undo` restores the files the turn changed and skips any that changed again since. Your index, branches and history are not touched.
+Before the first call of a turn that may change something, and again after it, the workspace is recorded as a git tree through a temporary index (`checkpoint.rs`). `/undo` restores the files the turn changed and skips any that changed again since. Your index, branches and history are not touched. Changes you make during the turn cannot be told apart from those of commands, so they are undone too; the undone versions stay in git, and Helix prints how to see them. Files ignored by git and repositories cloned by the agent are left alone.
 
 ### Messages During a Turn (`steer.rs`)
 A thread reads the keyboard while a turn runs. Sent messages wait in a queue that the engine empties before each model call; they are logged as `user_note`. If the turn ends first, they become the next request. After a stop or an error they return to the input line instead.
@@ -134,7 +134,7 @@ graph TD
 *   **User Mapping**: Runs operations as the host's UID/GID to avoid producing files owned by root on the host machine.
 
 ### 3.2 Git Worktree Sandbox
-The first change of a turn creates a worktree that starts from your current files, including uncommitted and untracked ones. After a successful turn the changes are merged back file by file. If you changed the same file in the meantime, your version stays and the worktree is kept, with its path printed. Commands can still reach the rest of the machine: this mode protects your files from mistakes, not from hostile code.
+The first change of a turn creates a worktree that starts from your current files, including uncommitted and untracked ones. After a successful turn the changes are merged back file by file. If you changed the same file in the meantime, your version stays and the worktree is kept, with its path printed. Executable bits and repositories cloned by the agent are merged too. Files that git ignores are merged only if the agent wrote them with its file tools. If a command changed one, such as `.env`, your version stays and the copy is kept; if a command deleted one, yours stays. Commands can still reach the rest of the machine: this mode protects your files from mistakes, not from hostile code.
 
 Installed dependencies are not copied: `node_modules`, `.venv` and `venv` become real directories whose entries link to the originals, so that installing or removing packages in the worktree leaves yours alone.
 

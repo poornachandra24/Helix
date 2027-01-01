@@ -40,28 +40,30 @@ A **swarm** asks once, showing its plan. Subagents then edit and run commands in
 
 **Checks** that run project code (`cargo check`, tests) ask once per session; `--yes` covers them. Parsers for changed files run without asking.
 
-Rules have the form `tool` or `tool:pattern`, where `*` matches any text and the pattern is compared with the command, path or URL. An `allow` pattern for `bash` never matches a command that chains, pipes, redirects or substitutes (`cargo test; rm …`), unless it is that exact command. `deny` rules for `read_file` also apply to `grep` and `run_python`. They do not stop an approved shell command from reading the same file, so treat them as a guard against mistakes.
+Rules have the form `tool` or `tool:pattern`, where `*` matches any text and the pattern is compared with the command, path or URL. An `allow` pattern for `bash` never matches a command that chains, pipes, redirects or substitutes (`cargo test; rm …`), unless it is that exact command. `deny` rules for `read_file` also apply to `grep` and `run_python`. Paths in rules may be relative to the workspace, absolute or start with `~/`, and apply however the model writes the path, including `/workspace/...` in `docker` mode. Approving one exact command for the session approves only that text: a `*` in it is no wildcard. `deny` rules for `read_file` do not stop an approved shell command from reading the same file, so treat them as a guard against mistakes.
 
 **Containment** decides what a call can reach:
 
 | Mode | File tools | Shell commands |
 |---|---|---|
 | `local` | Workspace only | Run as you, on your machine; writes are confined on Linux |
-| `worktree` | A copy of the repository | Run as you, starting in the copy; writes are confined on Linux |
+| `worktree` | A copy of the repository. Your own files ignored by git, such as `.env`, are never deleted, and only replaced by what the agent writes with its file tools | Run as you, starting in the copy; writes are confined on Linux |
 | `docker` | Workspace only | In a container with only the workspace mounted; the network is available |
 | `wasm` | A jail directory | No shell; WebAssembly modules under `wasmi` |
 
 **Write confinement (`confine.rs`):** On Linux with Landlock (kernel 5.19 or newer) the kernel stops commands and everything they start from writing outside the workspace, its git directory, temporary directories, package caches and the directories in `[confine] writable`. `sudo` does not work inside it. It does **not** limit reading files or the network, so an approved command can still read your keys and send them somewhere. The workspace's own `.git` directory and package caches are writable, so a command can still plant code there. On macOS, Windows and older kernels commands are not confined; the start screen shows whether it is active. MCP servers are not confined.
 
+`run_python` is an interpreter inside Helix without file, network or process access, apart from reading workspace files that no rule denies. It is limited to 5 seconds and 256 MB.
+
 `wasmi` has a known open advisory (RUSTSEC-2026-0482). Do not rely on `wasm` mode as the only protection against hostile modules.
 
-**MCP servers** run as you, outside any sandbox. A project's `mcp_config.json` is ignored until you approve its exact contents, and `--yes` does not count as approval. MCP tools ask before each call unless the server marks them read-only.
+**MCP servers** run as you, outside any sandbox. A project's `mcp_config.json` is ignored until you approve its exact contents, including the environment variables it sets, and `--yes` does not count as approval. MCP tools ask before each call unless the server marks them read-only.
 
 **Prompt injection:** Files, command output and web pages may contain text meant to steer the model. The system prompt tells it to ignore such instructions, which helps but is not a guarantee. Use `docker` mode and keep approvals on for untrusted repositories. `AGENTS.md` and similar files are read as instructions by design.
 
 **Tracing** is off by default. When it is on, prompts, tool arguments and tool output are sent to Logfire. Known credential formats are masked first, as in the logs; everything else is sent as it is.
 
-**Local data:** The configuration file, session logs and summaries are readable by you only (`0600`). Logs are redacted for known credential formats before writing; unknown formats are kept as they are. Memory is separated by workspace.
+**Local data:** The configuration file, session logs and summaries are readable by you only (`0600`). Logs are redacted for known credential formats before writing; unknown formats are kept as they are. Memory and the facts in `/ontology` are separated by workspace, apart from facts marked as global.
 
 ---
 
