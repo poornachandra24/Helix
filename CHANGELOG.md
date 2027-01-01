@@ -4,6 +4,18 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ---
 
+## [0.7.0](https://github.com/poornachandra24/Helix/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+
+### Features
+
+* swarm, verification, permissions, write confinement and a new terminal interface ([#43](https://github.com/poornachandra24/Helix/issues/43)) ([1e71a3b](https://github.com/poornachandra24/Helix/commit/1e71a3bf88135b1013b9a75fa9066237d9918855))
+
+
+### Bug Fixes
+
+* harden permissions, worktrees and releases, restructure the code and correct the docs ([#46](https://github.com/poornachandra24/Helix/issues/46)) ([aae4030](https://github.com/poornachandra24/Helix/commit/aae4030cdf4814595430993896b54d61a3feb353))
+
 ## [Unreleased]
 
 Helix is now described as what it is: an AI harness. You bring the model; Helix runs it on your machine, checks its work and keeps a record. This release adds swarms of parallel agents, verification, real permission rules and a new terminal interface.
