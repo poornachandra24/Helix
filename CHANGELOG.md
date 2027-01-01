@@ -4,6 +4,62 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ---
 
+## [0.7.0](https://github.com/poornachandra24/Helix/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+### Before you upgrade
+- Without a terminal, calls that need approval are refused. Pass `--yes` or add `allow` rules.
+- `--yes` no longer lets file tools leave the workspace. Pass `--allow-outside-workspace` if you need that.
+- On Linux, commands can only write to the workspace, temporary directories and package caches. Add more with `[confine] writable`.
+- A project's `mcp_config.json` is ignored until you approve it. In scripts, pass `--trust-project-mcp`.
+- `helix run` tests code changes. Pass `--no-verify` to skip this.
+- An invalid `config.toml` is an error, and a failed `helix run` exits with code 1.
+- The `workflow` tool (use `swarm`) and the `/optimize` command were removed.
+- You can delete the 128 MB `.fastembed_cache` directories in your projects.
+
+### Added
+- Parallel agents: `/swarm` and `--swarm`.
+- Testing: checks after each edit, project tests at the end of a turn, and `/verify`.
+- Permission rules, `/permissions`, and `/undo` for the last turn.
+- Multi-line input, `@file` completion, history, and messages while Helix works.
+- Tools: `grep`, `glob` and `run_python`.
+- `AGENTS.md` project instructions, and stored facts with `/ontology`.
+- `helix -c` continues the last chat in a directory. `helix "task"` works like `helix run`.
+- `/auto` and `/mcp`.
+- Token usage for each turn.
+- 28 eval tasks in `evals/`.
+- Downloads for Intel Macs.
+
+### Changed
+- Memory use at the prompt fell from 251 MB to 59 MB, and startup time from 1.4 to 0.4 seconds.
+- After a failed tool call, the model writes down the current state, the target state and how to close the gap.
+- Worktrees include uncommitted and untracked files, and merging never overwrites files you changed meanwhile.
+- In long chats, removed messages are summarized by the model.
+- Cancelling a command also stops its child processes.
+- `read_file` shows line numbers and reads long files in pages.
+- Memory search works without the embedding model.
+- Read-only tool calls run in parallel.
+
+### Security
+- Traces mask known credential formats.
+- Configuration, logs and summaries can only be read by your user.
+- Path rules apply however a path is written.
+- MCP tools ask before each call unless marked read-only, and cannot replace built-in tools.
+- The Docker sandbox no longer mounts the cargo directories of your machine.
+- The installers verify checksums.
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. RUSTSEC-2024-0445 and RUSTSEC-2026-0482 have no fix yet; both affect the WebAssembly sandbox.
+
+### Fixed
+- Containers and commands that kept running after Helix exited.
+- The context window of local Ollama models was guessed.
+- Windows: commands with double quotes, checks after edits, line endings, and tests of Python projects.
+- Helix could use the wrong repository when started from a git hook.
+- Crashes with characters such as `é`.
+- Examples in an answer were treated as tool calls.
+- Chat summaries and facts were visible in other workspaces.
+- Worktrees lost ignored files written by the agent, cloned repositories and executable bits.
+- `helix run` hung if an image did not exist.
+- Only one language was tested when a turn changed several.
+
 ## [0.6.0](https://github.com/poornachandra24/Helix/compare/v0.5.0...v0.6.0) (2026-11-27)
 
 
@@ -24,7 +80,7 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 * **ruvector-sona:** ensure non-zero latency in trajectory builder test on high-speed macOS runners ([#29](https://github.com/poornachandra24/Helix/issues/29)) ([460fb83](https://github.com/poornachandra24/Helix/commit/460fb83405da24d655fdf84077cb19653b3bf008))
 
-## [Unreleased]
+## Shipped in 0.5.0 and 0.6.0 without an entry of their own
 
 ### Added
 *   **OpenTelemetry & Logfire Subsystem**: Native tracing pipeline backed by Pydantic Logfire with non-blocking Tokio unbounded channels and synchronized shutdown/flush hooks.
@@ -32,9 +88,6 @@ All notable changes to the Helix project will be documented in this file. The fo
 *   **In-Memory Embedding Cache**: Integrated an in-memory vector cache in `HelixMemoryEngine` for `fastembed-rs` ONNX embeddings, cutting turn startup latency by ~1.5 seconds.
 *   **Multi-Agent Workflow Coordination Tools**: Added consensus verification tools and subagent execution primitives.
 *   **Interactive `/telemetry` Commands**: Added REPL commands `/telemetry on`, `/telemetry off`, `/telemetry token <token>`, and `/telemetry status` with persistent storage in `config.toml`.
-
-### Changed
-*   **OTel Call-Site Noise Filtering**: Applied targeted `EnvFilter` directly to `otel_layer` (`helix=info,ruvector_sona=info,tokenizers=off,hyper=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn`), slashing trace volume by >95% and raising signal purity to >85%.
 
 ### Security & Dependencies
 *   **Vulnerability Remediation (32 Advisories Cleared)**:
