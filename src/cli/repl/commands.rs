@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use console::style;
 use std::io::Write;
+use std::sync::Arc;
 
 use super::Repl;
 use super::completion::{Completion, print_help, split_provider, suggest_commands};
@@ -18,6 +19,7 @@ use crate::core::prompt::{self, Surface};
 use crate::core::telemetry::TelemetryManager;
 use crate::memory::HelixMemoryEngine;
 use crate::tools::policy;
+use crate::tools::swarm::SwarmTool;
 
 impl Repl {
     pub async fn run_command(&mut self, line: &str, completion: &Completion) {
@@ -162,8 +164,17 @@ impl Repl {
             println!("    {path}");
         }
         for path in &report.skipped {
-            let text = format!("{path} (left alone: it changed again since)");
+            let text = format!(
+                "{path} (left alone: it changed again since, or is a repository of its own)"
+            );
             println!("    {}", style(text).yellow());
+        }
+        if let Some(first) = report.restored.first() {
+            note("This includes changes you made yourself while the turn was running.");
+            let tree: String = report.undone.chars().take(12).collect();
+            note(&format!(
+                "To see an undone version: git show {tree}:{first}"
+            ));
         }
         // Otherwise the model would go on believing its edits are in place.
         self.engine.global_messages.push(serde_json::json!({
@@ -179,7 +190,13 @@ impl Repl {
 
     async fn verify(&mut self) -> Result<()> {
         note("Running the project's tests...");
-        let result = self.engine.verify_now().await?;
+        let result = self.engine.verify_now().await;
+        // In worktree mode the tests ran in a copy. The next turn must start from the files as they
+        // are then.
+        if let Some(message) = self.sandbox.finish_turn(true).await? {
+            note(&message);
+        }
+        let result = result?;
         if result.passed {
             ok(&format!("passed: {}", result.command));
         } else {
@@ -275,8 +292,15 @@ impl Repl {
         Ok(())
     }
 
+    /// Subagents use the same provider and model as the conversation.
+    fn update_swarm(&mut self) {
+        let swarm = SwarmTool::new(self.config.clone(), self.sandbox.clone());
+        Arc::make_mut(&mut self.engine.tools).register(swarm);
+    }
+
     async fn apply_config(&mut self) {
         self.sandbox.set_mode(self.config.sandbox_mode);
+        self.update_swarm();
         let tools = self.engine.tools.descriptors();
         let context = build_context(
             &self.config,
@@ -312,6 +336,7 @@ impl Repl {
         };
         self.config.thinking_level = Some(level.clone());
         self.engine.model.set_thinking_level(Some(level.clone()));
+        self.update_swarm();
         self.config.save()?;
         ok(&format!("Thinking level set to: {level}"));
         Ok(())

@@ -135,7 +135,7 @@ pub struct OpenAiCompatibleAdapter {
     rejected_fields: std::sync::RwLock<Vec<&'static str>>,
 }
 
-/// Request fields that are useful but not essential. If a provider answers 400 naming one of
+/// Request fields that are useful but not essential. If a provider answers 400 or 422 naming one of
 /// them, the request is repeated without it.
 const OPTIONAL_FIELDS: [&str; 3] = ["stream_options", "temperature", "reasoning_effort"];
 
@@ -620,7 +620,7 @@ impl OpenAiCompatibleAdapter {
                         .unwrap_or(1 << attempt);
                     let body = response.text().await.unwrap_or_default();
                     if may_retry
-                        && status == reqwest::StatusCode::BAD_REQUEST
+                        && matches!(status.as_u16(), 400 | 422)
                         && self.drop_rejected_field(&mut payload, &body)
                     {
                         continue;

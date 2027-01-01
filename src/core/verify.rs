@@ -309,6 +309,18 @@ fn is_toolchain_problem(output: &str) -> bool {
         || output.contains("no matching package named") && output.contains("offline")
 }
 
+/// Node cannot parse JSX, and older versions no modules in plain `.js` files, which bundlers accept.
+fn needs_a_bundler(output: &str) -> bool {
+    [
+        "SyntaxError: Unexpected token '<'\n",
+        "SyntaxError: Unexpected token 'export'",
+        "SyntaxError: Cannot use import statement outside a module",
+        "SyntaxError: Cannot use 'import.meta' outside a module",
+    ]
+    .iter()
+    .any(|error| output.replace('\r', "").contains(error))
+}
+
 /// The test run could not say anything about the code.
 fn is_inconclusive(exit_code: i32, output: &str) -> bool {
     matches!(exit_code, 126 | 127)
@@ -372,22 +384,21 @@ impl Verifier {
         self.config.command.is_some()
     }
 
-    /// The command that tests `changed` files.
-    pub fn test_command(&self, changed: &[String]) -> Option<String> {
+    /// The commands that test `changed` files: one for each language that has tests.
+    pub fn test_commands(&self, changed: &[String]) -> Vec<String> {
         if let Some(command) = &self.config.command {
-            return Some(command.clone());
+            return vec![command.clone()];
         }
         let covers = |t: &&Tests| {
             changed
                 .iter()
                 .any(|path| t.extensions.contains(&extension(path)))
         };
-        let tests = self
-            .tests
-            .iter()
-            .find(covers)
-            .or_else(|| self.tests.iter().find(|t| t.extensions.is_empty()))?;
-        Some(tests.command.clone())
+        let mut tests: Vec<&Tests> = self.tests.iter().filter(covers).collect();
+        if tests.is_empty() {
+            tests.extend(self.tests.iter().find(|t| t.extensions.is_empty()));
+        }
+        tests.into_iter().map(|t| t.command.clone()).collect()
     }
 
     /// Any test command of this project, whatever was changed.
@@ -396,15 +407,14 @@ impl Verifier {
         configured.or_else(|| self.tests.first().map(|t| t.command.clone()))
     }
 
-    /// Run the project's tests. `None` if there are none or they may not or cannot run.
-    pub async fn run_tests(&self, changed: &[String]) -> Option<CheckResult> {
-        let command = self.test_command(changed)?;
+    /// Run one of [`Self::test_commands`]. `None` if it may not or cannot run.
+    pub async fn run_tests(&self, command: &str) -> Option<CheckResult> {
         if !self.is_configured()
-            && !policy::authorize_check(&command, "Run the project's tests to check changes")
+            && !policy::authorize_check(command, "Run the project's tests to check changes")
         {
             return None;
         }
-        self.run(&command).await
+        self.run(command).await
     }
 
     /// Run `command` without asking. `None` if it could not run or found no tests.
@@ -469,7 +479,9 @@ impl Verifier {
             }
             let passed = result.exit_code == 0;
             let text = format!("{}{}", result.stdout, result.stderr);
-            if matches!(result.exit_code, 126 | 127) || !passed && is_toolchain_problem(&text) {
+            if matches!(result.exit_code, 126 | 127)
+                || !passed && (is_toolchain_problem(&text) || needs_a_bundler(&text))
+            {
                 continue; // says nothing about the code
             }
             last = Some(CheckResult {
@@ -728,6 +740,37 @@ mod tests {
                 .passed
         );
         assert!(verifier.after_edits(&["notes.md".into()]).await.is_none());
+    }
+
+    #[test]
+    fn every_changed_language_is_tested() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("Cargo.toml", "");
+        write("package.json", r#"{"scripts":{"test":"node --test"}}"#);
+        write("Makefile", "test:\n\ttrue\n");
+        let sandbox = SharedSandbox::new_with_dir(SandboxMode::Local, dir.path().into());
+        let mut verifier = Verifier::new(sandbox, VerifyConfig::default());
+        verifier.tests = detect_tests(dir.path());
+        let commands = |changed: &[&str]| {
+            let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
+            verifier.test_commands(&changed)
+        };
+        assert_eq!(
+            commands(&["src/lib.rs", "web/app.ts"]),
+            ["cargo test --quiet", "npm test"]
+        );
+        assert_eq!(commands(&["web/app.ts"]), ["npm test"]);
+        assert_eq!(commands(&["main.c"]), ["make test"]);
+    }
+
+    #[test]
+    fn code_for_a_bundler_is_not_an_error() {
+        let jsx =
+            "/a.js:2\n  return <b/>;\n         ^\n\nSyntaxError: Unexpected token '<'\n    at x";
+        assert!(needs_a_bundler(jsx));
+        assert!(!needs_a_bundler("SyntaxError: Unexpected token '<<'\n"));
+        assert!(!needs_a_bundler("SyntaxError: Unexpected token '}'\n"));
     }
 
     #[test]

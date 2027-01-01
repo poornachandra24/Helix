@@ -626,9 +626,14 @@ impl SharedSandbox {
 
     /// Finish a fork: apply its changes here, or set them aside if its agent failed.
     pub async fn merge(&self, fork: &SharedSandbox, success: bool) -> Result<MergeReport> {
-        let report = fork.finish_worktree(success).await;
+        let mut report = fork.finish_worktree(success).await;
         self.lock_forks()
             .retain(|f| !Arc::ptr_eq(&f.worktree, &fork.worktree));
+        if let Ok(report) = &mut report
+            && let Some(worktree) = &mut *self.worktree.lock().await
+        {
+            worktree.adopt_ignored(std::mem::take(&mut report.ignored));
+        }
         report
     }
 
@@ -721,11 +726,24 @@ impl SharedSandbox {
         // Subagents that were still working when the turn was cancelled.
         let forks = std::mem::take(&mut *self.lock_forks());
         let mut messages = Vec::new();
+        let mut failed = false;
+        // A problem with one copy must not make the work in the others go unnoticed.
+        let mut note = |result: Result<MergeReport>| match result {
+            Ok(report) => messages.extend(report.message()),
+            Err(e) => {
+                failed = true;
+                messages.push(format!("{e:#}"));
+            }
+        };
         for fork in forks {
-            messages.extend(fork.finish_worktree(false).await?.message());
+            note(fork.finish_worktree(false).await);
         }
-        messages.extend(self.finish_worktree(success).await?.message());
-        Ok((!messages.is_empty()).then(|| messages.join("\n")))
+        note(self.finish_worktree(success).await);
+        let messages = messages.join("\n");
+        if failed {
+            anyhow::bail!(messages);
+        }
+        Ok((!messages.is_empty()).then_some(messages))
     }
 
     fn in_worktree(&self, path: PathBuf) -> LocalSandbox {
@@ -793,7 +811,14 @@ impl SandboxBackend for SharedSandbox {
 
     async fn write_file(&self, path: &str, content: &str) -> Result<()> {
         let backend = self.backend(true).await?;
-        backend.write_file(&self.map_path(path), content).await
+        let path = self.map_path(path);
+        if self.get_mode() == SandboxMode::Worktree
+            && let Some(worktree) = &mut *self.worktree.lock().await
+            && let Ok(target) = resolve_and_validate_path(&worktree.path(), &path)
+        {
+            worktree.remember_ignored(&target);
+        }
+        backend.write_file(&path, content).await
     }
 
     async fn list_dir(&self, path: &str, max_depth: usize) -> Result<String> {
@@ -804,7 +829,7 @@ impl SandboxBackend for SharedSandbox {
 
 /// Windows writes canonical paths as `\\?\C:\...`, which `cmd.exe` cannot start in and which never
 /// compares equal to the usual form.
-fn plain(path: PathBuf) -> PathBuf {
+pub(super) fn plain(path: PathBuf) -> PathBuf {
     match path.to_string_lossy().strip_prefix(r"\\?\") {
         Some(rest) if cfg!(windows) && !rest.starts_with("UNC") => PathBuf::from(rest),
         _ => path,

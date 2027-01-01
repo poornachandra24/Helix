@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const DEFAULT_MAX_DURATION_SECS: u64 = 5;
+const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const DEFAULT_MAX_RECURSION: usize = 200;
 const DEFAULT_MAX_SUSPENSIONS: usize = 64;
 
@@ -119,6 +120,8 @@ impl MontyPythonTool {
             .max_feed_duration(self.max_duration)
             .max_turn_duration(self.max_duration);
         let mut limits = limits;
+        // The interpreter shares the memory of Helix.
+        limits.max_memory = Some(MAX_MEMORY);
         limits.max_recursion_depth = DEFAULT_MAX_RECURSION;
         limits.max_suspensions = DEFAULT_MAX_SUSPENSIONS;
         let tracker = ResourceTracker::new(limits);
@@ -303,6 +306,16 @@ sum(nums)
             "unexpected error for timeout: {}",
             err
         );
+    }
+
+    #[tokio::test]
+    async fn a_script_cannot_use_up_the_memory() {
+        let dir = TempDir::new().unwrap();
+        let tool = make_tool(dir.path());
+        for code in ["x = 'a' * 10**10", "x = [0]\nwhile True:\n    x = x + x\n"] {
+            let error = tool.execute_python(code).await.unwrap_err().to_string();
+            assert!(error.to_lowercase().contains("memory"), "{error}");
+        }
     }
 
     #[tokio::test]

@@ -232,6 +232,13 @@ fn redact_value(value: &mut Value) {
                     *s = "[REDACTED_CREDENTIALS]".to_string();
                     continue;
                 }
+                // The arguments of a tool call are JSON inside a string.
+                if k == "arguments"
+                    && let Value::String(s) = v
+                {
+                    *s = redact_text(s);
+                    continue;
+                }
                 redact_value(v);
             }
         }
@@ -304,8 +311,13 @@ pub fn redact_text(text: &str) -> String {
     if text.starts_with(['{', '['])
         && let Ok(mut value) = serde_json::from_str::<Value>(text)
     {
+        let original = value.clone();
         redact_value(&mut value);
-        return value.to_string();
+        return if value == original {
+            text.to_string()
+        } else {
+            value.to_string()
+        };
     }
     redact_secrets(text)
 }
@@ -367,6 +379,23 @@ mod tests {
         assert_eq!(val["api_key"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["password"], "[REDACTED_CREDENTIALS]");
         assert_eq!(val["nested"]["secret_token"], "[REDACTED_CREDENTIALS]");
+    }
+
+    #[test]
+    fn credentials_in_tool_arguments_are_redacted_and_the_json_stays_valid() {
+        for cmd in [
+            r#"export DB_PASSWORD="hunter2222""#,
+            r#"curl -d "X_TOKEN=hunter2222" url"#,
+        ] {
+            let arguments = json!({"cmd": cmd}).to_string();
+            let mut event = json!({"tool_calls": [{"function": {"arguments": arguments}}]});
+            redact_value(&mut event);
+            let saved = event["tool_calls"][0]["function"]["arguments"].as_str();
+            let saved: Value = serde_json::from_str(saved.unwrap()).unwrap();
+            assert!(!saved["cmd"].as_str().unwrap().contains("hunter2222"));
+        }
+        let untouched = r#"{ "cmd":  "ls" }"#;
+        assert_eq!(redact_text(untouched), untouched);
     }
 
     #[test]

@@ -144,7 +144,7 @@ pub fn describe_call(name: &str, args: &serde_json::Value) -> String {
             args["tasks"].as_array().map_or(0, Vec::len)
         ),
         "share_note" => "Share a note".to_string(),
-        _ => match crate::tools::policy::subject_of(args) {
+        _ => match crate::tools::policy::subject_of(name, args) {
             subject if subject.is_empty() => name.to_string(),
             subject => format!("{name} {subject}"),
         },

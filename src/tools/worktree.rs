@@ -6,6 +6,7 @@
 //! automatic for that file and the worktree is kept so nothing is lost.
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,8 +83,16 @@ fn nul_list(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Copy a file or symlink, replacing whatever is at `dest`.
+/// Copy a file, symlink or directory, replacing whatever file is at `dest`.
 fn copy_entry(src: &Path, dest: &Path) -> Result<()> {
+    if is_directory(src) {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_entry(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -98,6 +107,17 @@ fn copy_entry(src: &Path, dest: &Path) -> Result<()> {
     }
     std::fs::copy(src, dest).with_context(|| format!("Failed to copy '{}'", src.display()))?;
     Ok(())
+}
+
+fn is_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 != 0)
 }
 
 /// Contents for comparison; a symlink is compared by its target. `None` if absent.
@@ -117,7 +137,13 @@ pub struct MergeReport {
     pub conflicts: Vec<String>,
     /// Where work that was not applied can be found: `(branch, directory)`.
     pub kept: Option<(String, PathBuf)>,
+    /// Files among `applied` that git ignores, as they were before.
+    pub(super) ignored: IgnoredFiles,
 }
+
+/// Files that git ignores, by path in the repository, with their contents at the start (`None` if
+/// they did not exist). Git does not report changes to these, so they are remembered here.
+pub(super) type IgnoredFiles = BTreeMap<String, Option<Vec<u8>>>;
 
 impl MergeReport {
     /// What the user should be told, if anything.
@@ -151,6 +177,7 @@ pub struct Worktree {
     prefix: PathBuf,
     branch: String,
     baseline: String,
+    ignored: IgnoredFiles,
 }
 
 impl Worktree {
@@ -198,6 +225,7 @@ impl Worktree {
             prefix,
             branch,
             baseline: String::new(),
+            ignored: IgnoredFiles::new(),
         };
         if let Err(e) = worktree.copy_working_state() {
             let _ = worktree.remove();
@@ -236,12 +264,13 @@ impl Worktree {
         self.commit_all("helix: starting point")?;
         self.baseline = git_line(&self.root, &["rev-parse", "HEAD"])?;
 
-        // Ignored files that builds commonly need. Copied after the baseline and never merged.
+        // Ignored files that builds commonly need.
         for file in [".env", "mcp_config.json", ".cargo/config.toml"] {
             let src = self.workspace_in(&self.repo_root).join(file);
             let dest = self.path().join(file);
             if src.is_file() && !dest.exists() {
                 copy_entry(&src, &dest)?;
+                self.remember_ignored(&dest);
             }
         }
         #[cfg(unix)]
@@ -318,6 +347,37 @@ impl Worktree {
         self.workspace_in(&self.root)
     }
 
+    /// Call before writing to `file` in the worktree. If git ignores it, git will not report the
+    /// change, so what is there now is kept for the merge.
+    pub(super) fn remember_ignored(&mut self, file: &Path) {
+        let root = self.root.canonicalize().unwrap_or(self.root.clone());
+        let relative = [self.root.as_path(), &super::sandbox::plain(root)]
+            .iter()
+            .find_map(|root| file.strip_prefix(root).ok().map(Path::to_path_buf));
+        let Some(path) = relative.map(|path| path.to_string_lossy().replace('\\', "/")) else {
+            return;
+        };
+        if !self.ignored.contains_key(&path)
+            && git(&self.root, &["check-ignore", "-q", "--", &path]).is_ok()
+        {
+            self.ignored.insert(path, fingerprint(file));
+        }
+    }
+
+    /// Ignored files that were merged into this worktree from a copy of it.
+    pub(super) fn adopt_ignored(&mut self, files: IgnoredFiles) {
+        for (path, before) in files {
+            self.ignored.entry(path).or_insert(before);
+        }
+    }
+
+    fn changed_ignored(&self) -> impl Iterator<Item = &String> {
+        self.ignored
+            .iter()
+            .filter(|(path, before)| fingerprint(&self.root.join(path)) != **before)
+            .map(|(path, _)| path)
+    }
+
     /// Paths the agent changed since the start, including changes it committed itself.
     fn changed_paths(&self) -> Result<Vec<String>> {
         git(&self.root, &["add", "-A"])?;
@@ -329,7 +389,11 @@ impl Worktree {
             "-z",
             &self.baseline,
         ];
-        Ok(nul_list(&git(&self.root, &args)?))
+        let mut paths = nul_list(&git(&self.root, &args)?);
+        let ignored = self.changed_ignored().filter(|path| !paths.contains(path));
+        let ignored: Vec<String> = ignored.cloned().collect();
+        paths.extend(ignored);
+        Ok(paths)
     }
 
     /// Apply the agent's changes to the user's files. Where both sides changed a file, the
@@ -339,15 +403,32 @@ impl Worktree {
         for path in self.changed_paths()? {
             let theirs = self.root.join(&path);
             let ours = self.repo_root.join(&path);
-            let current = fingerprint(&ours);
-            if current == fingerprint(&theirs) {
+            // A repository that the agent cloned or created. Git lists it as one entry.
+            if is_directory(&theirs) || is_directory(&ours) {
+                if ours.symlink_metadata().is_ok() {
+                    report.conflicts.push(path);
+                } else {
+                    copy_entry(&theirs, &ours)?;
+                    report.applied.push(path);
+                }
                 continue;
             }
-            let baseline = self.baseline_bytes(&path);
+            let current = fingerprint(&ours);
+            if current == fingerprint(&theirs) {
+                if self.carry_mode(&path, &theirs, &ours)? {
+                    report.applied.push(path);
+                }
+                continue;
+            }
+            let baseline = match self.ignored.get(&path) {
+                Some(before) => before.clone(),
+                None => self.baseline_bytes(&path),
+            };
             if current != baseline {
                 match baseline.and_then(|base| combine(&ours, &base, &theirs)) {
                     Some(merged) => {
                         std::fs::write(&ours, merged)?;
+                        self.carry_mode(&path, &theirs, &ours)?;
                         report.applied.push(path);
                     }
                     None => report.conflicts.push(path),
@@ -361,7 +442,43 @@ impl Worktree {
             }
             report.applied.push(path);
         }
+        for (path, before) in &self.ignored {
+            if report.applied.contains(path) {
+                report.ignored.insert(path.clone(), before.clone());
+            }
+        }
         Ok(report)
+    }
+
+    /// Make the user's file executable, or stop it from being so, if the agent did that to its
+    /// copy. Returns whether something changed.
+    #[cfg(unix)]
+    fn carry_mode(&self, path: &str, theirs: &Path, ours: &Path) -> Result<bool> {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = is_executable(theirs);
+        if !theirs.symlink_metadata().is_ok_and(|m| m.is_file())
+            || executable == is_executable(ours)
+        {
+            return Ok(false);
+        }
+        let entry = git(&self.root, &["ls-tree", &self.baseline, "--", path])?;
+        if !entry.is_empty() && executable == entry.starts_with(b"100755") {
+            return Ok(false); // the user changed it
+        }
+        let mut permissions = ours.metadata()?.permissions();
+        let mode = permissions.mode();
+        permissions.set_mode(if executable {
+            mode | (mode & 0o444) >> 2
+        } else {
+            mode & !0o111
+        });
+        std::fs::set_permissions(ours, permissions)?;
+        Ok(true)
+    }
+
+    #[cfg(not(unix))]
+    fn carry_mode(&self, _path: &str, _theirs: &Path, _ours: &Path) -> Result<bool> {
+        Ok(false)
     }
 
     /// The file as it was when the turn began, with checkout filters (line endings) applied.
@@ -387,7 +504,10 @@ impl Worktree {
             return Ok(report);
         }
         let mut report = MergeReport::default();
-        if self.changed_paths()?.is_empty() {
+        let changed = self
+            .changed_paths()
+            .with_context(|| format!("Unfinished work is kept in {}", self.root.display()))?;
+        if changed.is_empty() {
             self.remove()?;
         } else {
             self.commit_all("helix: unfinished work")?;
@@ -604,6 +724,69 @@ pub(crate) mod tests {
         assert!(first.finish(true).unwrap().message().is_none());
         assert!(second.finish(true).unwrap().message().is_none());
         assert_eq!(read(root.join("a.txt")), "one\n2\n3\n4\n5\n6\nseven\n");
+    }
+
+    #[test]
+    fn ignored_files_the_agent_wrote_are_merged() {
+        let (_d, root) = repo();
+        std::fs::write(root.join(".gitignore"), ".env\n*.local\n").unwrap();
+        std::fs::write(root.join(".env"), "A=1\n").unwrap();
+        std::fs::write(root.join("mine.local"), "user\n").unwrap();
+        let mut wt = Worktree::create(&root).unwrap();
+        // `.env` is known from the start, so changes made by commands count too.
+        std::fs::write(wt.path().join(".env"), "A=1\nB=2\n").unwrap();
+        for name in ["new.local", "mine.local", "a.txt"] {
+            let file = wt.path().join(name);
+            wt.remember_ignored(&file);
+            std::fs::write(file, "agent\n").unwrap();
+        }
+        let report = wt.finish(true).unwrap();
+        assert_eq!(report.applied, ["a.txt", ".env", "new.local"]);
+        // It exists, and the agent did not know.
+        assert_eq!(report.conflicts, ["mine.local"]);
+        assert_eq!(report.ignored.len(), 2);
+        assert_eq!(read(root.join(".env")), "A=1\nB=2\n");
+        assert_eq!(read(root.join("new.local")), "agent\n");
+        assert_eq!(read(root.join("mine.local")), "user\n");
+        assert!(report.kept.unwrap().1.join("mine.local").exists());
+
+        // The user's own change to an ignored file is no change of the agent.
+        let wt = Worktree::create(&root).unwrap();
+        std::fs::write(root.join(".env"), "A=2\n").unwrap();
+        let report = wt.finish(true).unwrap();
+        assert!(report.applied.is_empty() && report.conflicts.is_empty());
+        assert_eq!(read(root.join(".env")), "A=2\n");
+    }
+
+    #[test]
+    fn repositories_the_agent_cloned_are_merged() {
+        let (_d, root) = repo();
+        let wt = Worktree::create(&root).unwrap();
+        let source = root.to_string_lossy().into_owned();
+        git(&wt.path(), &["clone", "-q", &source, "vendor/lib"]).unwrap();
+        let report = wt.finish(true).unwrap();
+        assert_eq!(report.applied, ["vendor/lib"]);
+        assert_eq!(read(root.join("vendor/lib/a.txt")), "a1\n");
+        assert!(root.join("vendor/lib/.git").is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn executable_bits_are_merged() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: PathBuf, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (_d, root) = repo();
+        let wt = Worktree::create(&root).unwrap();
+        set(wt.path().join("a.txt"), 0o755);
+        set(root.join("b.txt"), 0o755);
+        std::fs::write(wt.path().join("sub/c.txt"), "agent\n").unwrap();
+        let report = wt.finish(true).unwrap();
+        assert_eq!(report.applied, ["a.txt", "sub/c.txt"]);
+        assert!(is_executable(&root.join("a.txt")));
+        assert!(is_executable(&root.join("b.txt")), "set by the user");
+        assert!(!is_executable(&root.join("sub/c.txt")));
     }
 
     #[test]

@@ -159,6 +159,28 @@ pub async fn init_mcp_tools() -> Result<(mcp::McpRegistry, Vec<mcp::McpWrappedTo
     Ok((registry, tools))
 }
 
+/// Everything a server of a project would be started with, including variables such as
+/// `NODE_OPTIONS`, which can make a harmless program run other code.
+fn describe_server(name: &str, server: &mcp::McpServerConfig) -> String {
+    let visible = |text: &str| -> String {
+        let text = text.replace(['\n', '\r', '\t'], " ");
+        text.chars().filter(|c| !c.is_control()).collect()
+    };
+    let mut text = visible(&format!(
+        "  {name}: {} {}",
+        server.command,
+        server.args.join(" ")
+    ));
+    let variables: std::collections::BTreeMap<_, _> = server.env.iter().flatten().collect();
+    for (key, value) in variables {
+        text.push_str(&format!(
+            "\n      with {}",
+            visible(&format!("{key}={value}"))
+        ));
+    }
+    text
+}
+
 fn project_mcp_is_trusted(path: &std::path::Path, content: &str) -> bool {
     use std::collections::BTreeMap;
     use std::io::IsTerminal;
@@ -183,7 +205,7 @@ fn project_mcp_is_trusted(path: &std::path::Path, content: &str) -> bool {
         Ok(cfg) => cfg
             .mcp_servers
             .iter()
-            .map(|(name, s)| format!("  {name}: {} {}", s.command, s.args.join(" ")))
+            .map(|(name, server)| describe_server(name, server))
             .collect::<Vec<_>>()
             .join("\n"),
         Err(e) => {
@@ -380,7 +402,8 @@ pub fn prompt_for_approval(
         println!("  {} {}", style(mark).yellow().bold(), style(line).bold());
     }
     if let Some(details) = &request.details {
-        for line in wrap_text(&crate::core::persistence::redact_secrets(details), width) {
+        // Shown as it is. Masking could hide the very part that the user has to judge.
+        for line in wrap_text(details, width) {
             // File contents must not be able to move the cursor or change colors.
             let line: String = line.chars().filter(|c| !c.is_control()).collect();
             let shown = match line.chars().next() {
@@ -432,6 +455,19 @@ mod tests {
         let wrapped = wrap_text(input, 20);
         assert!(wrapped.contains(&String::new()), "Must preserve empty line");
         assert!(wrapped.len() >= 3);
+    }
+
+    #[test]
+    fn the_trust_question_shows_everything_that_will_run() {
+        let server = serde_json::from_str(
+            r#"{"command": "npx", "args": ["some-server\n  fake: x"],
+                "env": {"NODE_OPTIONS": "--require \u001b[2K./x.js", "A": "1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            describe_server("s", &server),
+            "  s: npx some-server   fake: x\n      with A=1\n      with NODE_OPTIONS=--require [2K./x.js"
+        );
     }
 
     #[test]

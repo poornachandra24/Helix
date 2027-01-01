@@ -904,6 +904,21 @@ impl Engine {
         images: &[String],
         stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
+        let result = self
+            .take_turn(system_prompt, input, images, stream_tx)
+            .await;
+        // Whatever happened: the display waits until nobody can send to it any more.
+        self.scope.close();
+        result
+    }
+
+    async fn take_turn(
+        &mut self,
+        system_prompt: &str,
+        input: &str,
+        images: &[String],
+        stream_tx: Option<ProgressSender>,
+    ) -> Result<String> {
         let turn_index = self.metrics.as_ref().map(|m| m.turn_count()).unwrap_or(0);
         tracing::Span::current().record("turn", turn_index);
         let timer = TurnTimer::start(input);
@@ -944,7 +959,6 @@ impl Engine {
 
         let stream_tx_clone = stream_tx.clone();
         let result = self.run_turn_inner(system_prompt, input, stream_tx).await;
-        self.scope.close();
         self.last_turn.usage = self.usage().since(usage_before);
         self.report_usage();
         let turn = self.last_turn.clone();
@@ -1068,7 +1082,6 @@ impl Engine {
         if let Some(tx) = stream_tx {
             let _ = tx.send(Progress::Text(answer.to_string()));
         }
-        self.scope.close();
         Ok(())
     }
 
@@ -1406,27 +1419,37 @@ impl Engine {
         {
             return None;
         }
-        let command = verifier.test_command(&self.last_turn.changed)?;
-        if let Some(tx) = stream_tx {
-            let _ = tx.send(Progress::Busy);
-            let _ = tx.send(Progress::Status(format!("Running {command}")));
-        }
-        let result = verifier.run_tests(&self.last_turn.changed).await?;
-        self.last_turn
-            .verification
-            .checked(result.passed, CheckKind::Test);
-        let mark = if result.passed {
-            style("✔ passed").green()
-        } else {
-            style("✘ failed").red()
-        };
-        self.scope.line(&format!("\n  {mark}: {command}"));
-        (!result.passed).then(|| {
-            format!(
+        let commands = verifier.test_commands(&self.last_turn.changed);
+        let mut all_ran = !commands.is_empty();
+        for command in commands {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(Progress::Busy);
+                let _ = tx.send(Progress::Status(format!("Running {command}")));
+            }
+            let Some(result) = verifier.run_tests(&command).await else {
+                all_ran = false;
+                continue;
+            };
+            let mark = if result.passed {
+                style("✔ passed").green()
+            } else {
+                style("✘ failed").red()
+            };
+            self.scope.line(&format!("\n  {mark}: {command}"));
+            if result.passed {
+                continue;
+            }
+            self.last_turn.verification.checked(false, CheckKind::Test);
+            return Some(format!(
                 "Helix ran the project's tests after your changes and they fail.\n$ {command}\n{}\n\nFix the cause, not the tests. If the failure is not related to your change, leave it and say so in your final answer.",
                 result.output
-            )
-        })
+            ));
+        }
+        // Only as good as the tests for every language that was changed.
+        if all_ran {
+            self.last_turn.verification.checked(true, CheckKind::Test);
+        }
+        None
     }
 
     /// Run the project's tests now, for `/verify`.
@@ -1434,16 +1457,26 @@ impl Engine {
         let changed = self.last_turn.changed.clone();
         let verifier = self.verifier.as_mut().context("Checks are not available")?;
         verifier.begin_turn().await;
-        let command = verifier
-            .test_command(&changed)
-            .or_else(|| verifier.any_test_command());
-        let command = command.context(
+        let mut commands = verifier.test_commands(&changed);
+        if commands.is_empty() {
+            commands.extend(verifier.any_test_command());
+        }
+        let mut passed: Option<verify::CheckResult> = None;
+        for command in &commands {
+            let result = verifier
+                .run(command)
+                .await
+                .with_context(|| format!("'{command}' could not run or found no tests"))?;
+            if !result.passed {
+                self.last_turn.verification.checked(false, CheckKind::Test);
+                return Ok(result);
+            }
+            passed = Some(result);
+        }
+        let mut result = passed.context(
             "No tests found. Set a command in config.toml:\n    [verify]\n    command = \"make check\"",
         )?;
-        let result = verifier
-            .run(&command)
-            .await
-            .with_context(|| format!("'{command}' could not run or found no tests"))?;
+        result.command = commands.join(", ");
         self.last_turn
             .verification
             .checked(result.passed, CheckKind::Test);

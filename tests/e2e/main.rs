@@ -26,9 +26,10 @@ enum Reply {
     Text(&'static str),
     CutOff(&'static str),
     BadRequest(&'static str),
+    Unprocessable(&'static str),
     Overloaded,
 }
-use Reply::{BadRequest, Calls, CutOff, Overloaded, Text};
+use Reply::{BadRequest, Calls, CutOff, Overloaded, Text, Unprocessable};
 
 type Script = VecDeque<Reply>;
 
@@ -143,6 +144,12 @@ fn serve(
         BadRequest(text) => {
             let body = json!({"error": {"message": text}}).to_string();
             respond(&mut stream, "400 Bad Request", "application/json", &body);
+            return;
+        }
+        Unprocessable(text) => {
+            let body = json!({"detail": [{"msg": text}]}).to_string();
+            let status = "422 Unprocessable Entity";
+            respond(&mut stream, status, "application/json", &body);
             return;
         }
         Overloaded => {
@@ -381,6 +388,8 @@ fn permission_rules_apply_without_a_terminal() {
     let script = || {
         vec![
             call("read_file", json!({"path": "./.env"})),
+            call("read_file", json!({"path": "../work/.env"})),
+            call("read_file", json!({"path": ".env", "cmd": "x"})),
             call("grep", json!({"pattern": "hunter"})),
             call("bash", json!({"cmd": "echo allowed > ok.txt"})),
             call("bash", json!({"cmd": "true && git push"})),
@@ -997,6 +1006,15 @@ fn compiler_errors_follow_the_edit_that_caused_them() {
     );
 }
 
+#[test]
+fn a_missing_image_is_an_error_and_helix_ends() {
+    let (ws, model) = local(vec![], "");
+    let out = ws.run(&["--yes", "--image", "missing.png"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("missing.png"), "{}", text(&out));
+    assert!(model.requests().is_empty());
+}
+
 // ── Model protocol ──────────────────────────────
 
 #[test]
@@ -1019,6 +1037,7 @@ fn rejected_optional_fields_and_cut_off_answers_are_handled() {
     let (ws, model) = local(
         vec![
             BadRequest("Unknown parameter: stream_options"),
+            Unprocessable("Extra inputs are not permitted: temperature"),
             CutOff("first half, "),
             Text("second half"),
         ],

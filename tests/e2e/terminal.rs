@@ -358,6 +358,49 @@ fn undo_restores_files_and_verify_runs_the_tests() {
 }
 
 #[test]
+fn a_turn_after_verify_starts_from_the_files_as_they_are_then() {
+    let ws = Workspace::git();
+    let model = Model::start(vec![
+        call("bash", json!({"cmd": "cat f.txt"})),
+        Text("Done."),
+    ]);
+    let rules = "[permissions]\nallow = [\"bash\"]\n[verify]\ncommand = \"test -f f.txt\"";
+    ws.configure(&model, "worktree", rules);
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.send("/verify");
+    t.see("passed");
+    t.see(PROMPT);
+    ws.write("f.txt", "fixed by the user\n");
+    t.send("go");
+    t.see(END_OF_TURN);
+    assert!(model.last_result().contains("fixed by the user"));
+    assert_eq!(ws.read("f.txt"), "fixed by the user\n");
+}
+
+#[test]
+fn subagents_use_the_model_that_was_switched_to() {
+    let tasks = json!([{"id": "a", "task": "look", "writes": false}]);
+    let (ws, model) = local(
+        vec![
+            call("swarm", json!({"goal": "g", "tasks": tasks})),
+            Text("Done."),
+        ],
+        "[permissions]\nallow = [\"swarm\"]",
+    );
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.send("/use another-model");
+    t.see("Switched to");
+    t.see(PROMPT);
+    t.send("go");
+    t.see(END_OF_TURN);
+    let requests = model.requests();
+    let subagent = requests.iter().find(|r| is_subagent(r)).unwrap();
+    assert_eq!(subagent["model"], "another-model");
+}
+
+#[test]
 fn a_session_continues_only_in_its_own_directory() {
     let (ws, model) = local(vec![], "");
     let mut t = Terminal::open(&ws, &[]);

@@ -118,6 +118,7 @@ pub trait Tool: Send + Sync {
 /// Central registry for all available tools.
 /// Uses `Arc<dyn Tool>` so individual tools can be cloned into
 /// parallel `tokio::spawn` tasks without copying.
+#[derive(Clone)]
 pub struct ToolRegistry {
     pub tools: HashMap<String, Arc<dyn Tool>>,
 }

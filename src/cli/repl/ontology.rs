@@ -57,9 +57,12 @@ fn run(db: &Connection, workspace: &str, session: &str, arg: &str) -> Result<Opt
                 bail!("Usage: /ontology {command} <name>");
             }
             let (found, done) = match command {
-                "forget" => (ontology::forget_entity(db, rest)?, "Forgot"),
-                "pin" => (ontology::set_pinned(db, rest, true)?, "pinned"),
-                _ => (ontology::set_pinned(db, rest, false)?, "unpinned"),
+                "forget" => (ontology::forget_entity(db, rest, workspace)?, "Forgot"),
+                "pin" => (ontology::set_pinned(db, rest, workspace, true)?, "pinned"),
+                _ => (
+                    ontology::set_pinned(db, rest, workspace, false)?,
+                    "unpinned",
+                ),
             };
             if !found {
                 bail!("'{rest}' not found.");
@@ -105,7 +108,7 @@ fn print(db: &Connection, workspace: &str) -> Result<()> {
             e.source_type
         );
     }
-    let relations = ontology::list_relations(db, false)?;
+    let relations = ontology::list_relations(db, workspace, false)?;
     if !relations.is_empty() {
         println!("\n  {}", style("Active Relations:").bold());
     }

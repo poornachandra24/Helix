@@ -48,7 +48,10 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 ### Security
 *   **Traces no longer contain known credential formats.** Prompts and tool output sent to Logfire are masked like the session logs. Unknown formats are still sent, so leave tracing off for confidential work.
 *   Configuration, logs and summaries are readable by you only (`0600`), and more formats of tokens, headers and parameters are masked in them.
-*   Keys typed while a question appears cannot approve it.
+*   Keys typed while a question appears cannot approve it, and approvals show the exact command without masking.
+*   Rules for paths apply however a path is written (`../project/.env`, absolute, `~/`), and unknown arguments of a call cannot get around them. Approving one exact command never approves others.
+*   The question whether to trust a project's MCP servers also shows the environment variables they get.
+*   `run_python` may use at most 256 MB of memory.
 *   MCP tools ask before each call unless marked read-only, and cannot replace built-in tools.
 *   The Docker sandbox no longer mounts host cargo directories. Installers verify SHA-256 checksums.
 *   `serde_json` 1.0.157 resolves RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659. Two advisories without a fix remain, both in the WebAssembly sandbox: RUSTSEC-2024-0445 and RUSTSEC-2026-0482.
@@ -63,7 +66,12 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   Text from the model could be mistaken for a display command.
 *   JSON examples in an answer were mistaken for tool calls, and words like "Error" in a file could abort a turn.
 *   Resumed sessions lost the answers to greetings.
-*   Session summaries were visible in other workspaces.
+*   Session summaries and facts from `/ontology` were visible in other workspaces.
+*   Worktree mode and swarms lost changes to files ignored by git (such as `.env`), cloned repositories and executable bits.
+*   `/undo` stopped halfway if the turn had cloned a repository. It now also says how to get an undone version back.
+*   `helix run` hung instead of reporting an image that does not exist.
+*   Only one language was tested when a turn changed several. JSX in `.js` files was reported as an error.
+*   Subagents kept using the old model after `/use`.
 
 ### Documentation
 *   The README says what sets Helix apart, what it lacks, and when another tool fits better.
