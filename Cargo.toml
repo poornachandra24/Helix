@@ -1,6 +1,6 @@
 [package]
 name = "helix"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 authors = ["Poornachandra <poornachandra24@users.noreply.github.com>"]
 description = "An open AI harness: bring any model, run it on your machine, check its work and see what it did"
