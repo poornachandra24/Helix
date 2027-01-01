@@ -97,6 +97,8 @@ Three separate questions decide what the model can do:
     allow = ["bash:cargo test*", "write_file:src/*"]
     deny  = ["read_file:.env", "bash:git push*"]
     ```
+    Paths may be relative to the workspace, absolute or start with `~/`; a rule applies however the model writes the path.
+
     Without a terminal, calls that need approval are refused unless you pass `--yes`.
 *   **What can it change?** On Linux (kernel 5.19 or newer), shell commands can only write to the workspace, temporary directories and package caches. Allow more in `config.toml`:
     ```toml
@@ -106,7 +108,7 @@ Three separate questions decide what the model can do:
     `--allow-outside-workspace` turns this off, e.g. in a benchmark container that installs packages.
 *   **What can it reach?** The sandbox mode: `local`, `worktree` (works on a copy of your repository, then merges back without overwriting files you changed meanwhile), `docker` or `wasm`. `--yes` never widens a sandbox.
 
-`/undo` restores the files changed by the last turn (git repositories only).
+`/undo` restores the files changed by the last turn (git repositories only). This includes changes you made yourself while the turn ran; Helix prints the command that shows an undone version.
 
 ---
 
@@ -227,13 +229,13 @@ max_steps = 40        # model calls per subagent
 model = "small-model" # default: the active model
 ```
 
-On Linux and macOS, `node_modules` and virtual environments are linked into each copy, and compiled Rust dependencies are shared. Other files ignored by git are missing there. Virtual environments with an editable install of the project are not linked, because they would run your code instead of the copy.
+On Linux and macOS, `node_modules` and virtual environments are linked into each copy, and compiled Rust dependencies are shared. Other files ignored by git are missing there, except `.env`, `mcp_config.json` and `.cargo/config.toml`. Commands in a copy cannot delete or replace your own ignored files. Virtual environments with an editable install of the project are not linked, because they would run your code instead of the copy.
 
 ---
 
 ## Verification
 
-Helix finds the test command of Rust, Go, JavaScript, Python and Make projects by itself. Set it if the detection is wrong; it then also runs after turns in the REPL:
+Helix finds the test command of Rust, Go, JavaScript, Python and Make projects by itself. If a turn changes several languages, the tests of each run. Set the command if the detection is wrong; it then also runs after turns in the REPL:
 
 ```toml
 [verify]

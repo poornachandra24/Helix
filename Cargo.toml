@@ -36,7 +36,6 @@ tokio = { version = "1.52.3", features = ["full"] }
 toml = "1.1.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-fastembed = "5"
 turbovec = "0.6.0"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
 rmcp = { version = "3.10.0", features = ["client", "transport-child-process"] }
@@ -55,6 +54,10 @@ monty-types = "1.7.0"
 blas-src = { version = "0.10", features = ["openblas"] }
 openblas-src = { version = "0.10", features = ["static"] }
 landlock = "0.4"
+
+# ONNX Runtime has no prebuilt library for Intel Macs; memory is searched by keyword there.
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+fastembed = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 blas-src = { version = "0.10", features = ["accelerate"] }

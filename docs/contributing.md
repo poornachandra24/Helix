@@ -124,4 +124,4 @@ The checkout and its `target` directory must not be below `/tmp`, because comman
 ### 4.5 Releases
 1.  Release Please keeps a pull request open that raises the version. CI runs on it like on any other.
 2.  Before merging it, move the text below `[Unreleased]` in `CHANGELOG.md` into the section of the new version. That section becomes the release notes.
-3.  After the merge, `release.yml` runs CI again and builds the four programs and the Docker image. It tests each of them and then publishes them: the image first, the GitHub release last.
+3.  After the merge, the new release is hidden as a draft, so that installers keep using the previous one. `release.yml` runs CI again and builds the four programs and the Docker image. It tests each of them and then publishes them: the image first, the GitHub release last.

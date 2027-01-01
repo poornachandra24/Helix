@@ -135,5 +135,6 @@ If a turn changed code and no test, build or similar command ran afterwards, or 
 
 - **Contents**: Shell calls show the command, file edits show a diff, a swarm shows its plan.
 - **Keys**: `y` approves once, `a` approves what the prompt names for the rest of the session, `n` or `Esc` declines. After declining you can type what Helix should do instead; `Enter` alone stops the turn.
-- **Redaction (`redact_secrets`)**: Masks known credential formats (API keys, GitHub/GitLab/Slack/AWS/Hugging Face tokens, JWTs, private keys) and assignments such as `DB_PASSWORD=...`. All other text, including whitespace, is unchanged.
+- **Approval prompts (`redact_known_tokens`)**: Mask only keys in well-known formats. Masking more could hide the part of a command that you have to judge.
+- **Logs (`redact_secrets`)**: Mask known credential formats (API keys, GitHub/GitLab/Slack/AWS/Hugging Face tokens, JWTs, private keys) and assignments such as `DB_PASSWORD=...`. All other text, including whitespace, is unchanged.
 - **Spinner**: Nothing else draws on the screen while a prompt is open.

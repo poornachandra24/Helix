@@ -8,7 +8,7 @@ Helix stores notes about earlier work on your machine and adds the ones related 
 
 *   **SQLite Metadata Store & FTS5 BM25 Search**: A local SQL database (`memory_meta.db`) that stores text snippets, associated files, and workspace directories. Uses SQLite's FTS5 extension to perform full-text BM25 search alongside vector queries.
 *   **turbovec Quantized Index**: A vector index (`memory_index.tvim`) that stores 4 instead of 32 bits per dimension, about an eighth of the size.
-*   **fastembed-rs ONNX Embeddings**: Runs the `BAAI/bge-small-en-v1.5` embedding model (384 dimensions) on your machine with ONNX Runtime. It is downloaded once (128 MB); after that no network is needed.
+*   **fastembed-rs ONNX Embeddings**: Runs the `BAAI/bge-small-en-v1.5` embedding model (384 dimensions) on your machine with ONNX Runtime. It is downloaded once (128 MB); after that no network is needed. On Intel Macs there is no prebuilt ONNX Runtime, so memory is searched by keyword only.
 *   **BM25 Hybrid Retrieval**: Combines semantic embeddings with lexical FTS5 queries using Reciprocal Rank Fusion (RRF).
 *   **Post-Mortem Reflective Memory**: When you leave a session, the model writes a summary that is stored for later.
 *   **Workspace Filtering & Allowlist**: To isolate workspaces, queries are filtered by mapping workspace row IDs from SQLite directly into `turbovec`'s search allowlist. Notes of one project are not shown in another.
