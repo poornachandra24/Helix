@@ -27,12 +27,12 @@ graph TD
     end
 
     subgraph Episodic Knowledge
-        History[Active Chat Turns] --> PMR[Post-Mortem Reflection Summary]
+        History[Finished Turns] --> PMR[Summary at the End of a Session]
     end
 
     subgraph Long-Term Knowledge
-        PMR --> SQLite[SQLite Metadata Index]
-        PMR --> TVec[turbovec Vector Store]
+        History & PMR --> SQLite[SQLite: Text and Keywords]
+        SQLite -->|at the next search| TVec[turbovec Vector Store]
         SQLite & TVec --> Retrieval[Hybrid BM25 + Vector Search]
         Retrieval --> UserMessage[Added to the Next User Message]
     end
@@ -144,6 +144,8 @@ sequenceDiagram
         Engine->>User: Show advice
     end
 
+    Engine->>Memory: insert(request and answer), if the turn succeeded
+
     Note over User, LLM: SESSION EXIT / EPISODIC CONSOLIDATION
     User->>Engine: Exit Command (/exit or /clear)
     Engine->>LLM: Call post-mortem prompt with entire session transcript
@@ -221,13 +223,13 @@ Upon termination of a REPL session (via `/exit` or normal interrupt), Helix summ
 graph LR
     History[Session History Buffer] --> Summarize[LLM Summarization Module]
     Summarize --> SummaryMarkdown[Markdown Session Summary]
-    SummaryMarkdown --> Vectorize[fastembed BGE-small Embedder]
-    SummaryMarkdown --> StoreSQL[SQLite Metadata Indexer]
-    Vectorize & StoreSQL --> Index[Local Memory Index]
+    SummaryMarkdown --> File[File in state_dir/memory/sessions]
+    SummaryMarkdown --> StoreSQL[SQLite: Text and Keywords]
+    StoreSQL -->|at the next search| Vectorize[Vector from BGE-small, added to the index]
 ```
 
 - **Summarization**: The engine passes the active session history to the LLM cloud/local engine, asking it to write a structured summary highlighting the goals achieved, technical decisions made, and outstanding issues.
-- **Indexing**: The generated summary is written to `<state_dir>/memory/sessions/` and automatically embedded and indexed in SQLite and `turbovec`. Summaries are redacted for secrets and only visible in the workspace they came from. Later sessions in the same workspace can find them.
+- **Indexing**: The generated summary is written to `<state_dir>/memory/sessions/` and indexed in SQLite; it gets its vector at the next search. Summaries are redacted for secrets and only visible in the workspace they came from. Later sessions in the same workspace can find them.
 
 ### 8.1 What to Expect
 

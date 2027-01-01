@@ -63,10 +63,10 @@ graph TD
 Helix estimates tokens with `tiktoken-rs` and OpenAI's `cl100k` tokenizer. Counts for other models are approximate. It counts:
 1.  The base system prompt.
 2.  All serialized tool schemas.
-3.  The active conversation history (system messages, user inputs, assistant outputs, tool results).
+3.  The active conversation history (system messages, user inputs, assistant outputs, tool results). Counts are remembered, so each message is counted only once.
 
 ### 3.2 Response Headroom
-Helix keeps part of the window (typically 4,096 tokens) free for the reply. The active context window size is calculated as:
+Helix keeps part of the window (2,048 tokens unless you set `response_headroom`) free for the reply. The active context window size is calculated as:
 $$\text{Active Context Window} = \text{Max Model Tokens} - \text{Response Headroom}$$
 
 ### 3.3 The Compaction Algorithm

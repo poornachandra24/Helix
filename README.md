@@ -70,18 +70,19 @@ docker run -it --rm \
 
 ```mermaid
 graph TD
-    User[User Input / REPL] -->|Prompt / Command| REPL[cli::repl::RawModeREPL]
-    REPL -->|Run Turn| Engine[core::engine::Engine]
-    Engine -->|1. Retrieve Context| Memory[memory::HelixMemoryEngine]
-    Memory -->|Embed Query| Embed[fastembed::TextEmbedding]
-    Memory -->|quantized vector search| Turbovec[turbovec::IdMapIndex]
-    Memory -->|lexical keyword search| SQLite[SQLite FTS5]
-    Engine -->|2. Reasoning Loop| Model[model::ModelAdapter]
-    Model -->|Generate Completion| API[LLM Endpoint: OpenAI/Ollama]
-    Engine -->|3. Dispatch Tools| Policy[tools::policy: deny / allow / ask]
-    Policy --> Tools[tools::ToolRegistry]
-    Tools -->|Local / WASM / Docker| Sandbox[tools::sandbox::SandboxBackend]
-    Engine -->|4. Store Turn| Memory
+    You([You]) -->|request, command or message during a turn| CLI[Terminal or helix run]
+    CLI --> Engine[Engine: one turn at a time]
+    Memory[(Memory: SQLite + vectors)] -->|related notes| Engine
+    Engine -->|finished turns| Memory
+    Engine <-->|history and tools / answer or tool calls| Model[Your model: local or cloud]
+    Engine -->|tool call| Policy{Permissions: deny, allow, ask}
+    Policy --> Tools[Built-in and MCP tools]
+    Tools -->|commands and files| Sandbox[Sandbox: local, worktree, docker, wasm]
+    Tools -->|swarm| Agents[Parallel agents, each with its own engine and copy of the repository]
+    Engine -->|after edits and at the end| Verify{Compiler and tests pass?}
+    Verify -->|no: errors go back to the model| Engine
+    Verify -->|yes| Result([Answer, changed files, /undo])
+    Engine -.->|every step| Log[(Session log)]
 ```
 
 ---

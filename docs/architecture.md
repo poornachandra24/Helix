@@ -10,26 +10,43 @@ The `Engine` calls the model, runs the tools it asks for, returns the results an
 
 ```mermaid
 sequenceDiagram
-    participant User as User / REPL
-    participant Engine as Orchestration Engine
-    participant Model as Model Adapter
-    participant Tools as Tool Registry
-    participant Memory as Semantic Memory
+    participant User as User
+    participant Engine as Engine
+    participant Memory as Memory
+    participant Model as Model
+    participant Tools as Tools and sandbox
+    participant Verify as Verifier
 
-    User->>Engine: Input Query
-    Engine->>Memory: Retrieve contextual memories
+    User->>Engine: Request
+    Engine->>Memory: Search
     Memory-->>Engine: Up to 5 related notes
-    loop Reason & Act (up to Max Iterations)
-        Engine->>Model: Request completions (with history + tools)
-        Model-->>Engine: Thoughts + Tool Call JSON / Final text
-        alt Tool Call Requested
-            Engine->>Tools: Dispatch tool (permission policy, then sandbox)
-            Tools-->>Engine: Tool stdout / stderr
-        else Final Answer
-            Note over Engine: Exit reasoning loop
+    loop Until a final answer or the step limit
+        User--)Engine: Messages typed during the turn
+        Engine->>Engine: Compact the history if it does not fit
+        Engine->>Model: System prompt, history and tool descriptions
+        alt The model asks for tools
+            Model-->>Engine: Tool calls
+            Engine->>User: Approval, if the permissions require it
+            Engine->>Tools: Run the calls
+            Tools-->>Engine: Output and status
+            opt A call failed
+                Engine->>Model: Describe current state, target state and gap
+                Model-->>Engine: Advice, added to the history
+            end
+            opt Files were edited
+                Engine->>Verify: Check the changed files
+                Verify-->>Engine: Compiler or parser errors, added to the output
+            end
+        else The model answers
+            Model-->>Engine: Final answer
+            opt Code changed and tests should run
+                Engine->>Verify: Run the project's tests
+                Verify-->>Engine: If they fail: back to the model, up to 3 times
+            end
         end
     end
-    Engine->>User: Stream & Swap Markdown Card
+    Engine->>Memory: Store request and answer
+    Engine-->>User: Answer, changed files, token usage
 ```
 
 ### Repair of Malformed Tool Calls
@@ -56,6 +73,19 @@ This happens only after failures, not after every step, to save model calls. Dis
 The outcome is recorded as `not_needed`, `unverified`, `passed` or `failed`.
 
 ### Swarm (`swarm.rs`)
+
+```mermaid
+graph LR
+    Lead[Lead agent] -->|goal, tasks, dependencies| Plan[Validated plan]
+    Plan -->|you approve it once| A[Agent: explore]
+    Plan --> B[Agent: edit]
+    Plan --> C[Agent: edit]
+    A -->|its result| D[Agent: edit, waits for A]
+    A & B & C & D <-.->|short notes| Notes[Shared notes]
+    B & C & D -->|own copies of the repository| Merge[Three-way merge, one copy at a time]
+    Merge -->|changes, conflicts and a short report per agent| Lead
+```
+
 The `swarm` tool takes a goal and a list of tasks with a role (`explore` or `edit`) and optional dependencies. Each task runs a full `Engine` with its own context window, session log and tools; subagents cannot start another swarm. Ready tasks run in parallel up to `max_parallel`.
 
 *   **Up**: the lead receives one bounded result with a report per task; full reports are on disk.
@@ -78,7 +108,7 @@ A thread reads the keyboard while a turn runs. Sent messages wait in a queue tha
 Helix keeps each request within the model's context window.
 
 *   **Token Estimate**: `tiktoken-rs` counts the system prompt, tool descriptions and history with OpenAI's `cl100k` tokenizer. For other models the count is approximate.
-*   **Response Headroom**: Part of the window (e.g., 4,096 tokens) is kept free for the reply.
+*   **Response Headroom**: Part of the window (2,048 tokens by default) is kept free for the reply.
 *   **Compaction**: Shortens old tool output first, then replaces the oldest messages with a summary. See [context_window_engineering.md](context_window_engineering.md).
 
 ---
@@ -87,19 +117,15 @@ Helix keeps each request within the model's context window.
 
 Commands run through a `SandboxBackend`. The modes differ a lot in how much they protect; see [security.md](security.md):
 
-```
-                  ┌─────────────────┐
-                  │ SandboxBackend  │
-                  └────────┬────────┘
-                           │
-         ┌─────────────────┼─────────────────┐
-         ▼                 ▼                 ▼
-  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐
-  │ Local Mode  │   │ Docker Mode │   │ Wasm Mode   │
-  └─────────────┘   ┌─────────────┐   └─────────────┘
-                    │ Stateful Daemon
-                    │ Cpu/Mem Limits
-                    │ Path Validations
+```mermaid
+graph TD
+    Call[Command from the model] --> Mode{sandbox_mode}
+    Mode -->|local| Confine[This machine, can write only to the workspace on Linux]
+    Mode -->|worktree| Tree[A copy of the repository, with the same limits]
+    Mode -->|docker| Docker[One container per session, 512 MB and 1 CPU]
+    Mode -->|wasm| Wasm[WebAssembly interpreter without files or network]
+    Tree -->|turn succeeded| Merge[Three-way merge into your files]
+    Tree -->|conflict or failure| Keep[The copy is kept and its path is shown]
 ```
 
 ### 3.1 Stateful Docker Sandbox
@@ -147,3 +173,20 @@ Off by default. When enabled, OpenTelemetry spans are sent to Pydantic Logfire, 
 ## 6. Records for Evaluation and Training
 
 Each turn gets a quality label (`high`, `medium`, `low`) from simple rules: repaired tool calls, compaction, number of steps, and whether code changes were verified. This helps to pick out examples; it does not prove that an answer was good. See [telemetry.md](telemetry.md) for the fields and their limits.
+
+---
+
+## 7. Cost in Time and Memory
+
+What grows with the length of a session or the size of a repository, and what limits it. Measured on an 8-core laptop.
+
+| Work | Grows with | Limit or measure |
+| --- | --- | --- |
+| Counting tokens before each step | New messages only: counts of earlier ones are remembered | 100,000 tokens: 37 ms the first time, 0.1 ms in later steps |
+| Sending the history | Whole history, as the APIs require | Context window; compaction aims at 80% of it so that it does not run at every step |
+| Command output | Output | At most 8 MB per stream is kept in memory; the model sees the start and end |
+| Web pages | Page size | The first 5 MB are read |
+| Memory search | Memories of the workspace | Top 5; vectors take 200 bytes each |
+| Snapshots for `/undo` | Files in the repository; only changed ones are read | 20,000 files: about 50 ms |
+| Worktrees | Files in the repository | One per editing agent, at most `max_parallel` at a time |
+| Swarm | Agents | At most `max_agents` (12), `max_parallel` at a time; the lead sees a bounded report from each |

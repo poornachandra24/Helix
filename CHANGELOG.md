@@ -40,11 +40,14 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   `read_file` returns numbered lines and pages through long files.
 *   Semantic memory works without its model, by keyword. Resumed sessions include tool calls and results.
 *   Local Ollama receives the context window as `num_ctx`, limited to 16,384 tokens unless overridden.
+*   Long sessions and long lists of sessions are faster: each message is counted once instead of before every step (0.1 instead of 37 ms for 100,000 tokens), and session files are read only when they are shown.
+*   `/status`, `/help` and the other lists look the same everywhere. The setup menu rejects numbers that are not numbers instead of clearing the value.
+*   `web_fetch` reads at most 5 MB of a page.
 *   Read-only tool calls of a step run in parallel. MCP servers can set `timeoutSecs`, and tools with the same name are kept apart.
 
 ### Security
 *   **Traces no longer contain known credential formats.** Prompts and tool output sent to Logfire are masked like the session logs. Unknown formats are still sent, so leave tracing off for confidential work.
-*   Configuration, logs and summaries are readable by you only (`0600`), and more token formats are masked in them.
+*   Configuration, logs and summaries are readable by you only (`0600`), and more formats of tokens, headers and parameters are masked in them.
 *   Keys typed while a question appears cannot approve it.
 *   MCP tools ask before each call unless marked read-only, and cannot replace built-in tools.
 *   The Docker sandbox no longer mounts host cargo directories. Installers verify SHA-256 checksums.
@@ -53,8 +56,10 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 ### Fixed
 *   Sandbox containers and commands that kept running after Helix exited or was cancelled.
 *   Windows: commands with double quotes, checks after edits, and line endings in worktrees and `/undo`.
+*   Windows: the tests of Python projects were started with `python3`, which Windows does not have.
 *   Started from a git hook, Helix could work on the wrong repository.
-*   Crashes when typing or previewing characters such as `é`.
+*   Crashes when typing or previewing characters such as `é`, or when a search page contained them.
+*   Text from the model could be mistaken for a display command.
 *   JSON examples in an answer were mistaken for tool calls, and words like "Error" in a file could abort a turn.
 *   Session summaries were visible in other workspaces.
 
@@ -66,6 +71,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   **Changes to Rust code could skip every check.** The script that looks for documentation-only changes misread them. It is rewritten and has tests of its own.
 *   Releases are published only after the full test suite has passed and the end-to-end tests have run against the very programs being released. Archives carry a signed record of where they were built.
 *   New end-to-end tests with a scripted model on Linux, macOS and Windows, tests of the interactive terminal, and tests of the Docker sandbox and the real embedding model.
+*   The code of the terminal and the configuration is split into small modules. Two dependencies fewer.
 *   CI uses actions pinned to exact commits, with read-only access, and audits dependencies every week.
 
 ---

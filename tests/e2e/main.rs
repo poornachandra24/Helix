@@ -26,8 +26,9 @@ enum Reply {
     Text(&'static str),
     CutOff(&'static str),
     BadRequest(&'static str),
+    Overloaded,
 }
-use Reply::{BadRequest, Calls, CutOff, Text};
+use Reply::{BadRequest, Calls, CutOff, Overloaded, Text};
 
 type Script = VecDeque<Reply>;
 
@@ -142,6 +143,11 @@ fn serve(
         BadRequest(text) => {
             let body = json!({"error": {"message": text}}).to_string();
             respond(&mut stream, "400 Bad Request", "application/json", &body);
+            return;
+        }
+        Overloaded => {
+            let status = "503 Service Unavailable\r\nRetry-After: 0";
+            respond(&mut stream, status, "text/plain", "busy");
             return;
         }
         Text(text) => (json!({"role": "assistant", "content": text}), "stop"),
@@ -912,6 +918,19 @@ fn cancelling_stops_the_whole_swarm() {
     std::thread::sleep(Duration::from_millis(3_500));
     assert!(!ws.home.join("orphan").exists());
     assert!(!ws.exists("w.txt"));
+}
+
+#[test]
+fn an_overloaded_provider_is_asked_again_but_not_forever() {
+    let (ws, model) = local(vec![Overloaded, Overloaded, Text("made it")], "");
+    let output = ws.run(&["--yes"]);
+    assert!(output.status.success() && text(&output).contains("made it"));
+    assert_eq!(model.main_requests().len(), 3);
+
+    let (ws, model) = local((0..9).map(|_| Overloaded).collect(), "");
+    let output = ws.run(&["--yes"]);
+    assert!(!output.status.success() && text(&output).contains("503"));
+    assert_eq!(model.main_requests().len(), 4);
 }
 
 // ── Verification ────────────────────────────────

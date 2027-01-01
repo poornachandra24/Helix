@@ -84,7 +84,7 @@ graph TD
     end
 
     subgraph Graceful Flush & Shutdown
-        CLI[cli::run / cli::repl::exit_gracefully] -->|Flush / Shutdown oneshot| ExporterTask
+        CLI[cli::run / cli::repl quit] -->|Flush / Shutdown oneshot| ExporterTask
         ExporterTask -->|Drain queue & flush HTTP| CLI
     end
 ```
