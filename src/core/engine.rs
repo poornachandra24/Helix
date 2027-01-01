@@ -5,11 +5,11 @@
     clippy::for_kv_map
 )]
 
+use crate::core::progress::{Progress, ProgressSender};
 use anyhow::{Context, Result};
 use console::style;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 
 use super::checkpoint::Checkpoints;
@@ -554,7 +554,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         extra_messages: &[Value],
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<(ModelResponse, usize)> {
         let tools = self.tools.descriptors();
         let mut local_messages = self.global_messages.clone();
@@ -586,7 +586,7 @@ impl Engine {
                 }
                 ModelResponse::ParseError { raw_text, error } => {
                     if let Some(ref tx_val) = stream_tx {
-                        let _ = tx_val.send("\x1b[R".to_string());
+                        let _ = tx_val.send(Progress::Restart);
                     }
                     self.scope.line(&format!(
                         "  {}",
@@ -618,7 +618,7 @@ impl Engine {
     async fn dispatch_tools(
         &mut self,
         calls: Vec<ToolCall>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Vec<(ToolCall, ToolOutcome)> {
         let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
         let needs_approval = |call: &ToolCall| {
@@ -631,12 +631,12 @@ impl Engine {
 
         if !parallel.is_empty() {
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
+                let _ = tx.send(Progress::Busy);
                 let status = if parallel.len() == 1 {
                     let call = &calls[parallel[0]];
-                    format!("\x1b[S{}", describe_call(&call.name, &call.args))
+                    Progress::Status(describe_call(&call.name, &call.args))
                 } else {
-                    format!("\x1b[SRunning {} lookups", parallel.len())
+                    Progress::Status(format!("Running {} lookups", parallel.len()))
                 };
                 let _ = tx.send(status);
             }
@@ -665,9 +665,9 @@ impl Engine {
                 continue;
             }
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
+                let _ = tx.send(Progress::Busy);
                 let call = &calls[i];
-                let _ = tx.send(format!("\x1b[S{}", describe_call(&call.name, &call.args)));
+                let _ = tx.send(Progress::Status(describe_call(&call.name, &call.args)));
             }
             let mut running = tokio::task::JoinSet::new();
             running.spawn(run_tool(
@@ -747,11 +747,7 @@ impl Engine {
     }
 
     /// Keep the history within the context window, replacing dropped messages with a summary.
-    async fn compact_history(
-        &mut self,
-        extra_tokens: usize,
-        stream_tx: &Option<UnboundedSender<String>>,
-    ) {
+    async fn compact_history(&mut self, extra_tokens: usize, stream_tx: &Option<ProgressSender>) {
         let compaction = self
             .context
             .compact(std::mem::take(&mut self.global_messages), extra_tokens);
@@ -763,7 +759,9 @@ impl Engine {
             return;
         }
         if let Some(tx) = stream_tx {
-            let _ = tx.send("\x1b[T  Compact: summarizing older messages".to_string());
+            let _ = tx.send(Progress::Note(
+                "  Compact: summarizing older messages".to_string(),
+            ));
         }
 
         let max_tokens = self.context.summary_tokens();
@@ -803,13 +801,13 @@ impl Engine {
         &mut self,
         goal: &str,
         failures: &[(String, String)],
-        stream_tx: &Option<UnboundedSender<String>>,
+        stream_tx: &Option<ProgressSender>,
     ) {
         if let Some(tx) = stream_tx {
-            let _ = tx.send(format!(
-                "\x1b[T    [Self-Correction] '{}' failed. Reflecting...",
+            let _ = tx.send(Progress::Note(format!(
+                "    [Self-Correction] '{}' failed. Reflecting...",
                 style(&failures[0].0).cyan()
-            ));
+            )));
         }
         let failed: Vec<String> = failures
             .iter()
@@ -840,11 +838,11 @@ impl Engine {
         let advice = crate::tools::output::preview(advice.trim(), 1_200);
         if let Some(tx) = stream_tx {
             for line in advice.lines() {
-                let _ = tx.send(format!(
-                    "\x1b[T    {} {}",
+                let _ = tx.send(Progress::Note(format!(
+                    "    {} {}",
                     style("│").magenta().dim(),
                     style(line).color256(246)
-                ));
+                )));
             }
         }
         self.global_messages
@@ -863,7 +861,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         input: &str,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         self.run_turn_with_images(system_prompt, input, &[], stream_tx)
             .await
@@ -896,7 +894,7 @@ impl Engine {
         system_prompt: &str,
         input: &str,
         images: &[String],
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         let turn_index = self.metrics.as_ref().map(|m| m.turn_count()).unwrap_or(0);
         tracing::Span::current().record("turn", turn_index);
@@ -949,12 +947,12 @@ impl Engine {
             // Stream response to the user with a dynamic token pacing animation
             if let Some(ref tx) = stream_tx {
                 // Clear the querying spinner
-                let _ = tx.send("\x03".to_string());
+                let _ = tx.send(Progress::Idle);
                 for token in response.split_inclusive(char::is_whitespace) {
-                    let _ = tx.send(token.to_string());
+                    let _ = tx.send(Progress::Text(token.to_string()));
                     tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 }
-                let _ = tx.send("\x04".to_string());
+                let _ = tx.send(Progress::Idle);
             }
 
             self.global_messages
@@ -1011,12 +1009,12 @@ impl Engine {
                 _ => "",
             };
             if !warning.is_empty() {
-                let _ = tx.send(format!("\x1b[T{}", style(warning).yellow()));
+                let _ = tx.send(Progress::Note(format!("{}", style(warning).yellow())));
             }
         }
 
         if let Some(ref tx) = stream_tx_clone {
-            let _ = tx.send("\x04".to_string());
+            let _ = tx.send(Progress::Idle);
         }
 
         // 2. Commit this turn to memory on success
@@ -1102,7 +1100,7 @@ impl Engine {
     }
 
     /// Time, relevant memories and project facts for the current request.
-    fn turn_context(&mut self, input: &str, stream_tx: &Option<UnboundedSender<String>>) -> String {
+    fn turn_context(&mut self, input: &str, stream_tx: &Option<ProgressSender>) -> String {
         let mut out = format!(
             "Current time: {}\n",
             chrono::Local::now().format("%Y-%m-%d %H:%M")
@@ -1110,13 +1108,13 @@ impl Engine {
         let (Some(memory), Ok(workspace)) = (self.memory.as_mut(), std::env::current_dir()) else {
             return out;
         };
-        let send = |text: String| {
+        let send = |progress: Progress| {
             if let Some(tx) = stream_tx {
-                let _ = tx.send(text);
+                let _ = tx.send(progress);
             }
         };
-        send("\x02".to_string());
-        send("\x1b[SQuerying semantic memory...".to_string());
+        send(Progress::Busy);
+        send(Progress::Status("Querying semantic memory...".to_string()));
         let workspace = workspace.to_string_lossy();
         let ontology =
             crate::memory::ontology::format_prompt_context(&memory.db, &workspace, input, 8);
@@ -1126,11 +1124,11 @@ impl Engine {
         }
         match memory.search(input, &workspace, 5) {
             Ok(matches) if !matches.is_empty() => {
-                send(format!(
-                    "\x1b[T  {} Memory: Found {} relevant workspace memories",
+                send(Progress::Note(format!(
+                    "  {} Memory: Found {} relevant workspace memories",
                     style("◆").color256(81),
                     style(matches.len()).bold().color256(253),
-                ));
+                )));
                 out.push_str(
                     "Notes from earlier sessions in this workspace (may be outdated; check before relying on them):\n",
                 );
@@ -1141,10 +1139,10 @@ impl Engine {
                     ));
                 }
             }
-            Ok(_) => send(format!(
-                "\x1b[T  {} Memory: No matching memories found in workspace",
+            Ok(_) => send(Progress::Note(format!(
+                "  {} Memory: No matching memories found in workspace",
                 style("◇").color256(244)
-            )),
+            ))),
             Err(e) => tracing::warn!("Memory search failed: {e}"),
         }
         out
@@ -1154,7 +1152,7 @@ impl Engine {
         &mut self,
         system_prompt: &str,
         input: &str,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<String> {
         // Text of an answer that is arriving in several parts because of the output limit.
         let mut partial = String::new();
@@ -1170,8 +1168,8 @@ impl Engine {
             self.last_turn.steps = step;
             tracing::info!(step, max = self.max_iterations, "Agent step");
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x02".to_string());
-                let _ = tx.send(format!("\x1b[SThinking (step {step})"));
+                let _ = tx.send(Progress::Busy);
+                let _ = tx.send(Progress::Status(format!("Thinking (step {step})")));
             }
             if step > 1
                 && let Some(news) = self.inbox.as_mut().and_then(|inbox| inbox())
@@ -1250,8 +1248,9 @@ impl Engine {
                             "You changed code but ran nothing afterwards. Check the change with the project's tests, build or a quick script, fix any problem, then give your final answer. If it cannot be checked here, say why.",
                         ));
                         if let Some(ref tx) = stream_tx {
-                            let _ =
-                                tx.send("\x1b[T\n  ● Asking for the change to be checked".into());
+                            let _ = tx.send(Progress::Note(
+                                "\n  ● Asking for the change to be checked".to_string(),
+                            ));
                         }
                         continue;
                     }
@@ -1266,7 +1265,7 @@ impl Engine {
             partial.clear();
             empty_replies = 0;
             if let Some(ref tx) = stream_tx {
-                let _ = tx.send("\x1b[R".to_string());
+                let _ = tx.send(Progress::Restart);
             }
             self.begin_checkpoint(&calls, input);
 
@@ -1322,7 +1321,7 @@ impl Engine {
 
             if let Some(reason) = denied {
                 if let Some(ref tx) = stream_tx {
-                    let _ = tx.send("\x03".to_string());
+                    let _ = tx.send(Progress::Idle);
                 }
                 anyhow::bail!("{reason}");
             }
@@ -1425,10 +1424,7 @@ impl Engine {
 
     /// Run the project's tests if code changed since they last passed. Returns what to tell the
     /// model if they fail.
-    async fn test_changes(
-        &mut self,
-        stream_tx: &Option<UnboundedSender<String>>,
-    ) -> Option<String> {
+    async fn test_changes(&mut self, stream_tx: &Option<ProgressSender>) -> Option<String> {
         let state = self.last_turn.verification;
         let verifier = self.verifier.as_ref()?;
         if !state.edited
@@ -1439,8 +1435,8 @@ impl Engine {
         }
         let command = verifier.test_command(&self.last_turn.changed)?;
         if let Some(tx) = stream_tx {
-            let _ = tx.send("\x02".to_string());
-            let _ = tx.send(format!("\x1b[SRunning {command}"));
+            let _ = tx.send(Progress::Busy);
+            let _ = tx.send(Progress::Status(format!("Running {command}")));
         }
         let result = verifier.run_tests(&self.last_turn.changed).await?;
         self.last_turn

@@ -4,10 +4,10 @@
 //! use it to show progress and to report tokens and changed files, none of which
 //! belong in the text that goes to the model.
 
+use crate::core::progress::{Progress, ProgressSender};
 use crate::model::TokenUsage;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc::UnboundedSender;
 
 /// Work a tool did beyond returning text.
 #[derive(Debug, Clone, Default)]
@@ -20,7 +20,7 @@ pub struct Delegated {
 #[derive(Default)]
 pub struct TurnScope {
     /// Progress messages for the display. `None` when nobody is watching.
-    tx: Mutex<Option<UnboundedSender<String>>>,
+    tx: Mutex<Option<ProgressSender>>,
     /// Name of the subagent this turn belongs to.
     agent: Option<String>,
     delegated: Mutex<Delegated>,
@@ -31,7 +31,7 @@ tokio::task_local! {
 }
 
 impl TurnScope {
-    pub fn new(tx: Option<UnboundedSender<String>>, agent: Option<String>) -> Arc<Self> {
+    pub fn new(tx: Option<ProgressSender>, agent: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             tx: Mutex::new(tx),
             agent,
@@ -50,17 +50,17 @@ impl TurnScope {
 
     /// Replace the text next to the spinner.
     pub fn status(&self, text: &str) {
-        self.send(format!("\x1b[S{text}"));
+        self.send(Progress::Status(text.to_string()));
     }
 
     /// Print a line above the spinner.
     pub fn line(&self, text: &str) {
-        self.send(format!("\x1b[T{text}"));
+        self.send(Progress::Note(text.to_string()));
     }
 
-    fn send(&self, message: String) {
+    fn send(&self, progress: Progress) {
         if let Some(tx) = &*self.tx.lock().unwrap_or_else(|e| e.into_inner()) {
-            let _ = tx.send(message);
+            let _ = tx.send(progress);
         }
     }
 
@@ -184,7 +184,7 @@ mod tests {
                 current.delegate(|d| d.changed.push("a.rs".into()));
             })
             .await;
-        assert_eq!(rx.recv().await.unwrap(), "\x1b[Thello");
+        assert_eq!(rx.recv().await, Some(Progress::Note("hello".into())));
         assert_eq!(scope.delegated().changed, ["a.rs"]);
         assert_eq!(TurnScope::current().agent(), None);
     }

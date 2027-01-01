@@ -18,6 +18,7 @@ pub mod context;
 pub mod engine;
 pub mod metrics;
 pub mod persistence;
+pub mod progress;
 pub mod prompt;
 pub mod telemetry;
 pub mod verify;

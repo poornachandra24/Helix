@@ -126,10 +126,10 @@ pub fn build_tool_registry(
     registry.register(builtins::ListDirTool::new(sandbox.clone()));
     registry.register(tools::search::GrepTool::new(sandbox.clone()));
     registry.register(tools::search::GlobTool::new(sandbox.clone()));
-    registry.register(builtins::WasmExecuteTool::new(sandbox.clone()));
+    registry.register(builtins::WasmExecuteTool);
     registry.register(tools::monty::MontyPythonTool::new(sandbox.clone()));
-    registry.register(builtins::WebFetchTool::new());
-    registry.register(builtins::WebSearchTool::new());
+    registry.register(tools::web::WebFetchTool::new());
+    registry.register(tools::web::WebSearchTool::new());
     registry.register(builtins::AddSkillTool::new(skills_dir));
     registry.register(tools::swarm::SwarmTool::new(config, sandbox));
     registry
@@ -264,106 +264,6 @@ pub fn count_omitted_turns(messages: &[serde_json::Value]) -> usize {
     total
 }
 
-pub fn print_status_card(
-    session_id: &str,
-    model_name: &str,
-    memory_size: usize,
-    active_skills: &[String],
-) {
-    use comfy_table::modifiers::UTF8_ROUND_CORNERS;
-    use comfy_table::presets::UTF8_BORDERS_ONLY;
-    use comfy_table::{Attribute, Cell, Color, ColumnConstraint, Table, Width};
-
-    let mut table = Table::new();
-    table.load_preset(UTF8_BORDERS_ONLY);
-    table.apply_modifier(UTF8_ROUND_CORNERS);
-    table.set_width(62);
-    table.set_constraints(vec![
-        ColumnConstraint::Absolute(Width::Fixed(18)),
-        ColumnConstraint::Absolute(Width::Fixed(40)),
-    ]);
-
-    // Row 1: Header
-    table.add_row(vec![
-        Cell::new("HELIX SYSTEM INTEGRATION STATUS")
-            .fg(Color::Cyan)
-            .add_attribute(Attribute::Bold),
-        Cell::new(""),
-    ]);
-
-    // Row 2: Separator
-    table.add_row(vec![
-        Cell::new("──────────────────").fg(Color::DarkGrey),
-        Cell::new("────────────────────────────────────────").fg(Color::DarkGrey),
-    ]);
-
-    // Row 3-6: Basic fields
-    table.add_row(vec![
-        Cell::new("Session ID")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(session_id).fg(Color::White),
-    ]);
-    table.add_row(vec![
-        Cell::new("Active Model")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(model_name).fg(Color::White),
-    ]);
-    let mem_str = format!("{} documents", memory_size);
-    table.add_row(vec![
-        Cell::new("Memory Size")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&mem_str).fg(Color::White),
-    ]);
-    let skills_str = if active_skills.is_empty() {
-        "none loaded".to_string()
-    } else {
-        format!(
-            "{} loaded ({})",
-            active_skills.len(),
-            active_skills.join(", ")
-        )
-    };
-    table.add_row(vec![
-        Cell::new("Active Skills")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(&skills_str).fg(Color::White),
-    ]);
-    let (tele_text, tele_color) = if let Some(mgr) = crate::core::TelemetryManager::global() {
-        if mgr.is_enabled() {
-            ("Enabled (Logfire OTel)", Color::Green)
-        } else if mgr.get_token().is_some() {
-            ("Disabled (token saved)", Color::Yellow)
-        } else {
-            ("Disabled", Color::DarkGrey)
-        }
-    } else {
-        ("Disabled", Color::DarkGrey)
-    };
-    table.add_row(vec![
-        Cell::new("Telemetry")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(tele_text).fg(tele_color),
-    ]);
-    let (exec_text, exec_color) = if is_autonomous() {
-        ("Autonomous (auto-approve ON)", Color::Yellow)
-    } else {
-        ("Interactive (confirm actions)", Color::Green)
-    };
-    table.add_row(vec![
-        Cell::new("Execution Mode")
-            .fg(Color::DarkGrey)
-            .add_attribute(Attribute::Bold),
-        Cell::new(exec_text).fg(exec_color),
-    ]);
-
-    println!("{table}");
-}
-
 pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
     let options = textwrap::Options::new(max_width)
         .break_words(true)
@@ -381,117 +281,6 @@ pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
             }
         })
         .collect()
-}
-
-/// Redacts common secret patterns (API keys, tokens, passwords) in a string
-/// so they are never shown in plain text in the terminal UI.
-/// Uses no external crates — pure stdlib string scanning.
-fn redact_secrets(input: &str) -> String {
-    // Keywords that signal the next token is a secret value.
-    const SECRET_KEYWORDS: &[&str] = &[
-        "key", "token", "secret", "password", "api", "auth", "bearer", "KEY", "TOKEN", "SECRET",
-        "PASSWORD", "API", "AUTH", "BEARER",
-    ];
-
-    let mut out = input.to_string();
-
-    // Pass 1 – env-var / shell style:  SOME_KEY=VALUE  or  KEY="VALUE"
-    // Walk through the string looking for `=` preceded by a secret keyword.
-    let mut result = String::with_capacity(out.len());
-    let mut i = 0;
-    let chars: Vec<char> = out.chars().collect();
-    while i < chars.len() {
-        // Look for '='
-        if chars[i] == '=' {
-            // Check if the word before '=' contains a secret keyword
-            let word_start = chars[..i]
-                .iter()
-                .rposition(|&c| {
-                    c == ' ' || c == '"' || c == '\'' || c == ';' || c == '&' || c == '\n'
-                })
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            let word: String = chars[word_start..i].iter().collect();
-            let word_lower = word.to_lowercase();
-            let is_secret = SECRET_KEYWORDS
-                .iter()
-                .any(|k| word_lower.contains(&k.to_lowercase()));
-
-            if is_secret {
-                result.push('=');
-                i += 1;
-                // Skip optional quote
-                let quote = if i < chars.len() && (chars[i] == '"' || chars[i] == '\'') {
-                    let q = chars[i];
-                    result.push(q);
-                    i += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                // The value runs until whitespace, matching quote, or end-of-string
-                let val_start = i;
-                while i < chars.len() {
-                    let c = chars[i];
-                    if let Some(q) = quote {
-                        if c == q {
-                            break;
-                        }
-                    } else if c == ' ' || c == '\'' || c == '"' || c == ';' || c == '&' || c == '\n'
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
-                let val_len = i - val_start;
-                if val_len >= 6 {
-                    result.push_str("***REDACTED***");
-                } else {
-                    result.extend(chars[val_start..i].iter());
-                }
-                continue;
-            }
-        }
-        result.push(chars[i]);
-        i += 1;
-    }
-    out = result;
-
-    // Pass 2 – HTTP header style:  Authorization: Bearer VALUE  /  xi-api-key: VALUE  /  Bearer VALUE
-    let header_triggers = [
-        "authorization: bearer ",
-        "xi-api-key:",
-        "bearer ",
-        "authorization:",
-    ];
-    for trigger in &header_triggers {
-        let trigger_lower = trigger.to_lowercase();
-        let mut new_out = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.to_lowercase().find(trigger_lower.as_str()) {
-            new_out.push_str(&rest[..pos + trigger.len()]);
-            rest = &rest[pos + trigger.len()..];
-            // skip optional space
-            let rest_trimmed = rest.trim_start_matches(' ');
-            let skipped = rest.len() - rest_trimmed.len();
-            for _ in 0..skipped {
-                new_out.push(' ');
-            }
-            rest = rest_trimmed;
-            // consume the value token (until whitespace or quote or end)
-            let end = rest.find([' ', '"', '\'', '\n']).unwrap_or(rest.len());
-            if end >= 6 {
-                new_out.push_str("***REDACTED***");
-            } else {
-                new_out.push_str(&rest[..end]);
-            }
-            rest = &rest[end..];
-        }
-        new_out.push_str(rest);
-        out = new_out;
-    }
-
-    out
 }
 
 /// Answer to an approval prompt.
@@ -591,7 +380,7 @@ pub fn prompt_for_approval(
         println!("  {} {}", style(mark).yellow().bold(), style(line).bold());
     }
     if let Some(details) = &request.details {
-        for line in wrap_text(&redact_secrets(details), width) {
+        for line in wrap_text(&crate::core::persistence::redact_secrets(details), width) {
             // File contents must not be able to move the cursor or change colors.
             let line: String = line.chars().filter(|c| !c.is_control()).collect();
             let shown = match line.chars().next() {
@@ -650,14 +439,5 @@ mod tests {
         let input = "Short line";
         let wrapped = wrap_text(input, 50);
         assert_eq!(wrapped, vec!["Short line"]);
-    }
-
-    #[test]
-    fn test_redact_secrets_in_payload() {
-        let input = "API_KEY=sk-1234567890abcdef and Authorization: Bearer secret_token_xyz";
-        let redacted = redact_secrets(input);
-        assert!(!redacted.contains("sk-1234567890abcdef"));
-        assert!(!redacted.contains("secret_token_xyz"));
-        assert!(redacted.contains("***REDACTED***"));
     }
 }

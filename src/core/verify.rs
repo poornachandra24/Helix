@@ -267,11 +267,11 @@ fn detect_tests(root: &Path) -> Vec<Tests> {
             .iter()
             .all(|f| std::fs::read_to_string(f).is_ok_and(|text| text.contains("unittest")));
         let command = if only_unittest {
-            "python3 -m unittest"
+            "-m unittest"
         } else {
-            "python3 -m pytest -q"
+            "-m pytest -q"
         };
-        add(command, &["py"]);
+        add(&format!("{PYTHON} {command}"), &["py"]);
     }
     let make = read("Makefile");
     if make.lines().any(|l| l.starts_with("test:")) {
@@ -544,6 +544,7 @@ fn nearest(root: &Path, file: &Path, marker: &str) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Python's installer for Windows provides no `python3`.
 const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
 
 fn quote(text: &str) -> String {
@@ -681,14 +682,23 @@ mod tests {
             r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
         );
         write("test_a.py", "import unittest\n");
-        assert_eq!(detect_tests(dir.path())[0].command, "python3 -m unittest");
+        assert_eq!(
+            detect_tests(dir.path())[0].command,
+            format!("{PYTHON} -m unittest")
+        );
         write("test_b.py", "def test_x(): pass\n");
         write("Cargo.toml", "");
         let commands: Vec<String> = detect_tests(dir.path())
             .into_iter()
             .map(|t| t.command)
             .collect();
-        assert_eq!(commands, ["cargo test --quiet", "python3 -m pytest -q"]);
+        assert_eq!(
+            commands,
+            [
+                "cargo test --quiet",
+                format!("{PYTHON} -m pytest -q").as_str()
+            ]
+        );
     }
 
     #[tokio::test]

@@ -128,7 +128,6 @@
 pub mod cli;
 pub mod config;
 pub mod core;
-pub mod error;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 extern crate blas_src;

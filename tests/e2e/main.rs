@@ -942,7 +942,10 @@ fn the_projects_tests_decide_whether_work_is_done() {
     let requests = model.main_requests();
     assert_eq!(requests.len(), 5, "{}", text(&output));
     let told = requests[3]["messages"].to_string();
-    assert!(told.contains("AssertionError") && told.contains(&format!("{PYTHON} -m unittest")));
+    assert!(
+        told.contains("AssertionError") && told.contains(&format!("{PYTHON} -m unittest")),
+        "{told}"
+    );
     let t: Value = serde_json::from_slice(&std::fs::read(trajectory).unwrap()).unwrap();
     assert_eq!(t["verification"], "passed");
 

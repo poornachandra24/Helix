@@ -148,7 +148,8 @@ pub enum Input {
     Exit,
 }
 
-type Suggestion = (String, String);
+/// What to insert, and what it means.
+pub type Suggestion = (String, String);
 
 pub struct Editor {
     history: Vec<String>,

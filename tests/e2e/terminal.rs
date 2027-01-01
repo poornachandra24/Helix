@@ -19,6 +19,12 @@ struct Terminal {
 
 impl Terminal {
     fn open(ws: &Workspace, args: &[&str]) -> Self {
+        let mut cmd = ws.program();
+        cmd.args(args);
+        Self::start(cmd)
+    }
+
+    fn start(mut cmd: Command) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         grantpt(&master).unwrap();
         unlockpt(&master).unwrap();
@@ -36,9 +42,7 @@ impl Terminal {
         };
         rustix::termios::tcsetwinsize(&side, size).unwrap();
 
-        let mut cmd = ws.program();
-        cmd.args(args)
-            .env("TERM", "xterm-256color")
+        cmd.env("TERM", "xterm-256color")
             .stdin(side.try_clone().unwrap())
             .stdout(side.try_clone().unwrap())
             .stderr(side);
@@ -120,6 +124,13 @@ impl Terminal {
             self.press(c.encode_utf8(&mut [0; 4]));
             self.watch(Duration::from_millis(5));
         }
+    }
+
+    /// Send a command and return what it shows, which must contain `expected`.
+    fn command(&mut self, line: &str, expected: &str) -> String {
+        self.send(line);
+        let shown = self.see(expected);
+        shown + &self.see(PROMPT)
     }
 
     fn send(&mut self, line: &str) {
@@ -403,4 +414,133 @@ fn project_servers_start_only_after_a_yes_and_are_asked_about_again_when_changed
     configure("two");
     answer(Some("n"));
     assert!(!ws.exists("two"));
+}
+
+#[test]
+fn settings_can_be_changed_between_requests() {
+    let (ws, model) = local(vec![], "");
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.command("/help", "/permissions [clear]");
+    t.command("/status", "CONTEXT WINDOW BUDGET");
+    t.command("/providers", "active");
+    t.command("/permissions", "Allowed for this session");
+    t.command("/permissions clear", "dropped");
+    t.command("/mcp", "No MCP servers configured");
+    t.command("/swarm", "Usage: /swarm <goal>");
+    t.command("/nonsense", "Unknown or incomplete command");
+    t.command("/ontology", "not active");
+
+    t.command("/thinking", "Current thinking level: default");
+    t.command("/thinking often", "Invalid level");
+    t.command("/thinking HIGH", "Thinking level set to: high");
+    t.command("/thinking 2048", "Thinking level set to: 2048");
+
+    t.command("/auto", "Interactive");
+    t.command("/auto toggle", "ENABLED");
+    t.command("/auto status", "Autonomous");
+    t.command("/auto off", "DISABLED");
+    t.command("/auto perhaps", "Usage: /auto");
+
+    t.command("/telemetry", "Disabled");
+    t.command("/telemetry token abcd1234efgh", "updated");
+    t.command("/trace status", "saved (abcd***efgh)");
+    t.command("/telemetry off", "Telemetry disabled");
+
+    t.command("/use other-model", "Switched to Mock / other-model");
+    t.command("/use mock third", "Switched to Mock / third");
+    t.send("what is new here?");
+    t.see(END_OF_TURN);
+    assert_eq!(model.main_requests()[0]["model"], "third");
+    let saved = std::fs::read_to_string(ws.config_path()).unwrap();
+    assert!(saved.contains("active_model = \"third\"") && saved.contains("2048"));
+}
+
+#[test]
+fn history_can_be_cleared_forgotten_and_resumed() {
+    let (ws, model) = local(vec![], "");
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.command("/sessions", "No saved sessions");
+    for question in ["alpha", "beta"] {
+        t.send(question);
+        t.see(END_OF_TURN);
+        t.see(PROMPT);
+    }
+    t.command("/forget", "Last turn removed");
+    t.send("gamma");
+    t.see(END_OF_TURN);
+    t.see(PROMPT);
+    let last = model.main_requests().pop().unwrap();
+    let asked = user_texts(&last).join("|");
+    assert!(asked.contains("alpha") && asked.contains("gamma") && !asked.contains("beta"));
+
+    t.command("/clear", "Context cleared");
+    t.send("delta");
+    t.see(END_OF_TURN);
+    t.see(PROMPT);
+    let last = model.main_requests().pop().unwrap();
+    assert!(!user_texts(&last).join("|").contains("alpha"));
+
+    let listed = t.command("/sessions", "to load one");
+    let id = listed
+        .split_whitespace()
+        .find(|word| word.len() > 12 && word.chars().next().unwrap().is_ascii_hexdigit())
+        .expect("a session id")
+        .to_string();
+    t.command("/resume", &id);
+    t.command("/resume missing", "not found");
+    t.command(&format!("/resume {id}"), "Resumed");
+    t.send("epsilon");
+    t.see(END_OF_TURN);
+    let last = model.main_requests().pop().unwrap();
+    assert!(user_texts(&last).join("|").contains("gamma"));
+}
+
+#[test]
+fn facts_about_the_user_can_be_edited() {
+    let (ws, model) = local(vec![], "");
+    let mut cmd = ws.program();
+    cmd.env_remove("HELIX_NO_MEMORY");
+    let mut t = Terminal::start(cmd);
+    t.see(PROMPT);
+    t.command("/memory", "No memories recorded yet");
+    t.command("/ontology", "No ontology entries yet");
+    t.command("/ontology add tool", "Usage: /ontology add");
+    t.command("/ontology add tool Ruff formats Python", "Saved");
+    t.command("/ontology add tool Black an old formatter", "Saved");
+    t.command("/ontology link Ruff replaces", "Usage: /ontology link");
+    t.command("/ontology link Ruff replaces Black", "Linked");
+    t.command("/ontology pin Ruff", "pinned");
+    t.command("/ontology pin Nothing", "not found");
+    let shown = t.command("/ontology list", "Active Relations");
+    assert!(shown.contains("[PINNED]") && shown.contains("formats Python"));
+    t.send("what is new here?");
+    t.see(END_OF_TURN);
+    t.see(PROMPT);
+    let request = model.main_requests()[0].to_string();
+    assert!(request.contains("formats Python"), "{request}");
+
+    t.command("/ontology forget Black", "Forgot");
+    t.command("/ontology clear", "Cleared all");
+    t.command("/ontology dance", "Unknown subcommand");
+    t.command("/memory --clear", "cleared successfully");
+}
+
+#[test]
+fn commands_and_sessions_are_completed() {
+    let (ws, _model) = local(vec![], "");
+    let mut t = Terminal::open(&ws, &[]);
+    t.see(PROMPT);
+    t.type_text("/per");
+    t.see("/permissions");
+    t.press("\t\r");
+    t.see("PERMISSIONS");
+    t.see(PROMPT);
+    t.type_text("/use ");
+    t.see("/use Mock");
+    t.press("\x15");
+    t.type_text("/use é");
+    t.press("\r");
+    t.see("Switched to Mock / é");
 }

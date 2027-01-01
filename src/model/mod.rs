@@ -10,10 +10,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 
+use crate::core::progress::{Progress, ProgressSender};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ApiFormat, AppConfig, Provider};
 use crate::tools::ToolDescriptor;
@@ -106,7 +106,7 @@ pub trait ModelAdapter: Send + Sync {
         system_prompt: &str,
         messages: &[Value],
         tools: Vec<ToolDescriptor>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<ModelResponse>;
 
     fn provider_name(&self) -> &str;
@@ -599,7 +599,7 @@ impl OpenAiCompatibleAdapter {
         line: &str,
         format: &ApiFormat,
         state: &mut StreamState,
-        stream_tx: &Option<UnboundedSender<String>>,
+        stream_tx: &Option<ProgressSender>,
     ) -> Result<()> {
         let json_str = if let Some(content) = line.strip_prefix("data:") {
             let content = content.trim();
@@ -651,7 +651,7 @@ impl OpenAiCompatibleAdapter {
                     {
                         state.reasoning.push_str(reasoning);
                         if let Some(tx) = stream_tx {
-                            let _ = tx.send(format!("\x1b[H{}", reasoning));
+                            let _ = tx.send(Progress::Reasoning(reasoning.to_string()));
                         }
                     }
 
@@ -659,7 +659,7 @@ impl OpenAiCompatibleAdapter {
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                         state.text.push_str(content);
                         if let Some(tx) = stream_tx {
-                            let _ = tx.send(content.to_string());
+                            let _ = tx.send(Progress::Text(content.to_string()));
                         }
                     }
 
@@ -712,14 +712,14 @@ impl OpenAiCompatibleAdapter {
                 {
                     state.reasoning.push_str(reasoning);
                     if let Some(tx) = stream_tx {
-                        let _ = tx.send(format!("\x1b[H{}", reasoning));
+                        let _ = tx.send(Progress::Reasoning(reasoning.to_string()));
                     }
                 }
 
                 if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
                     state.text.push_str(content);
                     if let Some(tx) = stream_tx {
-                        let _ = tx.send(content.to_string());
+                        let _ = tx.send(Progress::Text(content.to_string()));
                     }
                 }
 
@@ -802,7 +802,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         system_prompt: &str,
         messages: &[Value],
         tools: Vec<ToolDescriptor>,
-        stream_tx: Option<UnboundedSender<String>>,
+        stream_tx: Option<ProgressSender>,
     ) -> Result<ModelResponse> {
         let mut cache = self.resolved_provider.lock().await;
         let provider = if let Some(ref p) = *cache {
@@ -826,7 +826,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         tracing::debug!(endpoint = %endpoint, "Calling model");
 
         if let Some(ref tx) = stream_tx {
-            let _ = tx.send("\x02".to_string());
+            let _ = tx.send(Progress::Busy);
         }
 
         const MAX_HTTP_RETRIES: u32 = 3;
@@ -857,7 +857,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                         && provider.name == "Ollama Cloud"
                     {
                         if let Some(ref tx) = stream_tx {
-                            let _ = tx.send("\x03".to_string());
+                            let _ = tx.send(Progress::Idle);
                         }
                         anyhow::bail!(
                             "Ollama Cloud authentication failed (401 Unauthorized).\n\n\
@@ -893,11 +893,11 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                             "Transient HTTP error; retrying"
                         );
                         if let Some(tx) = &stream_tx {
-                            let _ = tx.send(format!(
-                                "\x1b[S{} answered {}; trying again in {wait_secs}s",
+                            let _ = tx.send(Progress::Status(format!(
+                                "{} answered {}; trying again in {wait_secs}s",
                                 provider.name,
                                 status.as_u16()
-                            ));
+                            )));
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                         continue;
@@ -915,10 +915,10 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                             "Transient request error; retrying"
                         );
                         if let Some(tx) = &stream_tx {
-                            let _ = tx.send(format!(
-                                "\x1b[SCannot reach {}; trying again in {wait_secs}s",
+                            let _ = tx.send(Progress::Status(format!(
+                                "Cannot reach {}; trying again in {wait_secs}s",
                                 provider.name
-                            ));
+                            )));
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                         continue;
@@ -942,7 +942,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         }
 
         if let Some(ref tx) = stream_tx {
-            let _ = tx.send("\x03".to_string());
+            let _ = tx.send(Progress::Idle);
         }
 
         let resp_val = match resp_opt {

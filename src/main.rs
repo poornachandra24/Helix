@@ -40,7 +40,6 @@ struct Args {
 }
 
 #[derive(Subcommand, Debug)]
-#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Interactive chat REPL (default)
     Chat {
@@ -54,74 +53,7 @@ enum Command {
         session_id: String,
     },
     /// Run a single goal and exit
-    Run {
-        /// The goal or instruction to execute
-        goal: String,
-
-        /// Automatically approve tool execution without interactive confirmation prompts
-        #[arg(short = 'y', long = "yes", alias = "non-interactive")]
-        yes: bool,
-
-        /// Model to use for this execution
-        #[arg(short, long)]
-        model: Option<String>,
-
-        /// Provider name or endpoint to use
-        #[arg(short, long)]
-        provider: Option<String>,
-
-        /// API key override
-        #[arg(long)]
-        api_key: Option<String>,
-
-        /// Base URL override
-        #[arg(long)]
-        api_base: Option<String>,
-
-        /// Disable local ONNX semantic memory and embeddings (lean benchmark mode)
-        #[arg(long)]
-        no_memory: bool,
-
-        /// Disable secondary LLM self-reflection calls to minimize harness tax
-        #[arg(long)]
-        no_reflection: bool,
-
-        /// Do not run the project's tests after code changes
-        #[arg(long)]
-        no_verify: bool,
-
-        /// Split the goal among parallel subagents
-        #[arg(long)]
-        swarm: bool,
-
-        /// Maximum agent tool loop iterations (default: 30, 0 for unlimited)
-        #[arg(long, default_value_t = 30)]
-        max_iterations: usize,
-
-        /// Reasoning effort / thinking level (off, low, medium, high, or budget in tokens)
-        #[arg(long = "thinking", alias = "reasoning-effort")]
-        thinking: Option<String>,
-
-        /// Context window size override in tokens
-        #[arg(long)]
-        context_window: Option<usize>,
-
-        /// Response headroom / max output token reservation
-        #[arg(long = "response-headroom", alias = "max-tokens")]
-        response_headroom: Option<usize>,
-
-        /// Image file path or URL to attach to the initial prompt (repeatable)
-        #[arg(long = "image", value_name = "PATH")]
-        images: Vec<String>,
-
-        /// Path to export execution trajectory JSON (for Harbor / evaluation leaderboards)
-        #[arg(long)]
-        output_trajectory: Option<String>,
-
-        /// Enable Logfire OpenTelemetry tracing for this run
-        #[arg(long, alias = "logfire")]
-        trace: bool,
-    },
+    Run(Box<cli::run::RunOptions>),
     /// Configure models and providers
     Config,
     /// Uninstall Helix CLI and clean up configuration files
@@ -206,7 +138,7 @@ async fn run() -> Result<()> {
     }
 
     // Check if --trace was set on CLI
-    let trace_cli = args.trace || matches!(&args.cmd, Some(Command::Run { trace: true, .. }));
+    let trace_cli = args.trace || matches!(&args.cmd, Some(Command::Run(run)) if run.trace);
     if trace_cli {
         app_config.enable_telemetry = true;
     }
@@ -260,47 +192,9 @@ async fn run() -> Result<()> {
             Ok(())
         }
 
-        Some(Command::Run {
-            goal,
-            yes,
-            model,
-            provider,
-            api_key,
-            api_base,
-            no_memory,
-            no_reflection,
-            no_verify,
-            swarm,
-            max_iterations,
-            thinking,
-            context_window,
-            response_headroom,
-            images,
-            output_trajectory,
-            trace: _,
-        }) => {
-            let opts = cli::run::RunOptions {
-                goal: goal.clone(),
-                yes: *yes,
-                model: model.clone(),
-                provider: provider.clone(),
-                api_key: api_key.clone(),
-                api_base: api_base.clone(),
-                no_memory: *no_memory,
-                no_reflection: *no_reflection,
-                no_verify: *no_verify,
-                swarm: *swarm,
-                max_iterations: *max_iterations,
-                thinking: thinking.clone(),
-                context_window: *context_window,
-                response_headroom: *response_headroom,
-                images: images.clone(),
-                output_trajectory: output_trajectory.clone(),
-            };
-            cli::run::run_single(&app_config, opts)
-                .await
-                .map(|ok| succeeded = ok)
-        }
+        Some(Command::Run(options)) => cli::run::run_single(app_config, options)
+            .await
+            .map(|ok| succeeded = ok),
 
         Some(Command::Chat { .. }) | Some(Command::Resume { .. }) | None => {
             cli::repl::run_repl(app_config, resume_id).await

@@ -18,6 +18,7 @@
 
 pub mod builtins;
 pub mod confine;
+pub mod loader;
 pub mod mcp;
 pub mod monty;
 pub mod output;
@@ -27,6 +28,7 @@ pub mod sandbox;
 pub mod scope;
 pub mod search;
 pub mod swarm;
+pub mod web;
 pub(crate) mod worktree;
 
 #[cfg(test)]

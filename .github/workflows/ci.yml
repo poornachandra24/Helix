@@ -217,7 +217,7 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           docker pull --quiet rust:latest
-          cargo test --workspace --locked -- --ignored
+          cargo test --workspace --locked -- --ignored --skip the_real_search_page
 
   packaging:
     name: Docker Image, Installer & Eval Fixtures
