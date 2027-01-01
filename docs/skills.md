@@ -1,8 +1,6 @@
 # Helix Skill Registry
 
-Helix includes a lightweight, local **Skill Registry** subsystem that allows users to define custom, domain-specific agent instructions, workflows, or rules. 
-
-Rather than overloading the baseline system prompt or requiring manual copy-paste at the start of every session, you can define these guidelines as modular text files.
+Helix includes a lightweight, local **Skill Registry** subsystem that lets you write instructions, workflows or rules as text files that the model loads when a task needs them.
 
 ---
 

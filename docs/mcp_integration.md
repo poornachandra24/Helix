@@ -1,6 +1,6 @@
 # Model Context Protocol (MCP) Integration
 
-Helix supports dynamic tool registration through the **Model Context Protocol (MCP)**. This allows the engine to load external tools (e.g., databases, browser controllers, search engines) at runtime without compiling new Rust code.
+Helix can use tools from **Model Context Protocol (MCP)** servers, such as databases or browser control, without changing its code. Servers must run as local programs; see [Current Limits](#current-limits).
 
 ---
 
@@ -55,7 +55,7 @@ sequenceDiagram
 
 ## Dynamic Registration vs. Context Window Injection
 
-Understanding how tools flow from an external MCP server into the LLM context window is critical for managing performance and token budgets:
+Connecting a server costs no tokens; offering its tools to the model does:
 
 1.  **Handshake & Discovery (Dynamic Registration)**:
     -   On startup or configuration hot-reload, Helix reads `mcp_config.json`, spawns the listed server processes (via `stdio` piping), and performs the initialization handshake.
@@ -67,8 +67,8 @@ Understanding how tools flow from an external MCP server into the LLM context wi
     -   Helix serializes the parameters and descriptions of these tools into the standard JSON schemas expected by the LLM (under the `tools` payload argument).
     -   Once injected, these schemas occupy actual slots inside the active **LLM Context Window**.
 3.  **The Critical Distinction**:
-    -   **Registered Tools**: Sit passively in memory and run as local subprocesses. They have a zero-token footprint on the LLM.
-    -   **Context-Injected Tools**: Actively consumed by the LLM during inference. They directly exhaust the model's token limit. Therefore, optimizing tool descriptions and schema sizing is a critical task in Context Window Engineering.
+    -   **Registered Tools**: Known to Helix, but not sent to the model. They use no tokens.
+    -   **Context-Injected Tools**: Sent with every model call and counted against its context window. Connect only the servers you need.
 
 ---
 
@@ -107,7 +107,7 @@ A project's `./mcp_config.json` starts programs chosen by whoever wrote the repo
 *   `requiresConfirmation` *(optional)*: Whether this server's tools need approval. By default all do, except those the server marks as read-only. `true` or `false` applies to every tool of the server.
 *   `timeoutSecs` *(optional)*: Timeout in seconds for handshake/list (default `30s`) and tool calls (default `60s`).
 
-### Safety & Reliability Guarantees
+### Names, Output and Status
 *   **No Core-Tool Shadowing**: Active MCP tools cannot overwrite built-in Helix tools (`bash`, `read_file`, etc.).
 *   **Collision Namespacing**: If two MCP servers expose a tool with the same name, the second is registered as `<server>__<tool>` while still invoking the remote tool by its original name.
 *   **Multi-Block & Truncated Output**: Text/resource blocks are joined with newlines, binary/image blocks emit descriptive placeholders, and long responses are shortened; the full text is saved and can be read back.
@@ -126,7 +126,7 @@ A project's `./mcp_config.json` starts programs chosen by whoever wrote the repo
 
 ## Dynamic Configuration Hot-Reloading
 
-To prevent developers from having to restart active sessions when adding new capabilities, Helix supports zero-downtime hot-reloading for MCP configurations:
+You can change the MCP configuration without restarting Helix:
 
 1.  After each turn Helix checks whether `mcp_config.json` changed or appeared.
 2.  If so, a project file must be approved again (see *Trust*). Then all servers are stopped and started from the new configuration.

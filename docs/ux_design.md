@@ -117,7 +117,7 @@ println!("{}", border_color.apply_to(format!("╭── {} {}╮",
 
 ## 4. Word Wrapping & Markdown Rendering
 
-We use a hybrid approach to balance streaming response indicators with high-fidelity markdown rendering:
+The reply is shown once it is complete, so that Markdown can be rendered:
 
 - **Buffer and Spin**: During token generation, tokens are buffered into a complete response string while displaying an async tick spinner (`⠋ thinking...`).
 - **Markdown Formatting**: When token generation completes, the full response is rendered via `termimad` (using a default responsive terminal skin) to wrap text to `content_width` and handle rich formatting (bold, lists, headers, code blocks).

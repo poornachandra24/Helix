@@ -319,7 +319,7 @@ pub fn build_user_content_with_images(input: &str, images: &[String]) -> Result<
     Ok(Value::Array(parts))
 }
 
-/// Main autonomous agent execution engine coordinating planning loops, tool dispatch,
+/// The engine loop: coordinates model calls, tool dispatch,
 /// local healer retries, metrics recording, and semantic query projection adaptation.
 pub struct Engine {
     /// Boxed model adapter — swap providers at runtime without recompiling.

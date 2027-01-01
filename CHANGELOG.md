@@ -26,6 +26,10 @@ All notable changes to the Helix project will be documented in this file. The fo
 
 ## [Unreleased]
 
+### Documentation
+*   Helix is described as an AI harness throughout, with what sets it apart, its known gaps and when another tool fits better.
+*   Corrected claims that were wrong or exaggerated: `cargo install helix` installs an unrelated project, traces are not ready-made DPO pairs and are sent without redaction, token counts are estimates, and the description of the vector quantization.
+
 ### Security
 *   **Consent is never assumed**: Without a terminal, calls that need approval are refused unless `--yes` or an allow rule covers them. Previously they ran.
 *   **`--yes` no longer widens the sandbox**: File tools stay inside the workspace. Use `--allow-outside-workspace` to opt out in `local` and `worktree` mode.

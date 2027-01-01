@@ -5,7 +5,7 @@ use helix::tools::{policy, sandbox};
 use helix::{cli, config};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Helix, a general-purpose AI harness you run on your own machine and can inspect", long_about = None)]
+#[command(author, version, about = "Helix, an open AI harness: bring any model, run it on your machine, check its work and see what it did", long_about = None)]
 struct Args {
     #[command(subcommand)]
     cmd: Option<Command>,
