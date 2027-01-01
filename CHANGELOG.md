@@ -62,6 +62,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 *   Crashes when typing or previewing characters such as `é`, or when a search page contained them.
 *   Text from the model could be mistaken for a display command.
 *   JSON examples in an answer were mistaken for tool calls, and words like "Error" in a file could abort a turn.
+*   Resumed sessions lost the answers to greetings.
 *   Session summaries were visible in other workspaces.
 
 ### Documentation

@@ -362,6 +362,7 @@ fn a_session_continues_only_in_its_own_directory() {
     let (ws, model) = local(vec![], "");
     let mut t = Terminal::open(&ws, &[]);
     t.see(PROMPT);
+    t.command("hi", "How can I help you today?"); // answered without the model
     t.send("alpha question");
     t.see(END_OF_TURN);
     t.see(PROMPT);
@@ -381,7 +382,10 @@ fn a_session_continues_only_in_its_own_directory() {
     t.send("beta");
     t.see(END_OF_TURN);
     let last = model.main_requests().pop().unwrap();
-    assert!(user_texts(&last)[0].starts_with("alpha question"));
+    let messages = last["messages"].as_array().unwrap();
+    let roles: Vec<_> = messages.iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles[1..5], ["user", "assistant", "user", "assistant"]);
+    assert!(user_texts(&last)[1].starts_with("alpha question"));
 }
 
 #[test]

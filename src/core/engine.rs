@@ -235,9 +235,8 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
-/// Pre-configured list of static conversational greetings and common starter questions
-/// mapped to direct, instant response text to avoid model invocation overhead.
-pub const GREETINGS: &[(&str, &str)] = &[
+/// Messages that need no model, with their answers.
+const GREETINGS: &[(&str, &str)] = &[
     ("hi", "Hello! How can I help you today?"),
     ("hello", "Hello! How can I help you today?"),
     ("hey", "Hey there! How can I help you today?"),
@@ -276,6 +275,15 @@ pub const GREETINGS: &[(&str, &str)] = &[
         "I can search and read workspace files, execute sandboxed shell commands, run local tools via the Model Context Protocol (MCP), and help you write or debug code.",
     ),
 ];
+
+fn greeting(input: &str) -> Option<&'static str> {
+    let input = input
+        .trim()
+        .trim_end_matches(['?', '!', '.'])
+        .to_lowercase();
+    let (_, answer) = GREETINGS.iter().find(|(message, _)| *message == input)?;
+    Some(answer)
+}
 
 /// Parse a structured image attachment marker emitted by `read_file` / `read_image`.
 /// Returns `(path, mime_type, byte_len, data_url)` if valid.
@@ -907,73 +915,15 @@ impl Engine {
         // A cancelled turn can leave calls without results.
         super::context::close_dangling_calls(&mut self.global_messages);
 
-        // ── Check Greetings Cache (Lexical check) ─────────────────────────────
-        let cleaned = input.trim().to_lowercase();
-        let cleaned_trimmed = cleaned.strip_suffix('?').unwrap_or(&cleaned).trim();
-        let mut cache_hit: Option<String> = None;
-
-        // Never intercept greetings in headless/benchmark mode, with images, or on longer prompts
         if !self.is_headless
             && images.is_empty()
-            && input.split_whitespace().count() <= 3
-            && input.len() <= 30
+            && let Some(answer) = greeting(input)
         {
-            for (q, r) in GREETINGS {
-                if cleaned == *q || cleaned_trimmed == *q {
-                    cache_hit = Some((*r).to_string());
-                    break;
-                }
+            self.answer_greeting(input, answer, &stream_tx).await?;
+            if let Some(collector) = &mut self.metrics {
+                collector.record(timer.finish(turn_index, 0, 0, 0, false, false));
             }
-        }
-
-        if let Some(response) = cache_hit {
-            let span = tracing::Span::current();
-            span.record("output", response.as_str());
-            span.record("output_len", response.len());
-            span.record("tool_calls_count", 0usize);
-            span.record("steps_count", 0usize);
-            span.record("dataset.quality_tier", "high");
-            span.record("dataset.tools_used", "");
-            span.record("dataset.has_healer_retries", false);
-            span.record("dataset.healer_retry_count", 0usize);
-            span.record("dataset.is_successful", true);
-
-            // Echo inputs to local session/global logs
-            self.global_messages
-                .push(json!({"role": "user", "content": input}));
-            self.session
-                .append(json!({"event": "user_input", "content": input}))?;
-
-            // Stream response to the user with a dynamic token pacing animation
-            if let Some(ref tx) = stream_tx {
-                // Clear the querying spinner
-                let _ = tx.send(Progress::Idle);
-                for token in response.split_inclusive(char::is_whitespace) {
-                    let _ = tx.send(Progress::Text(token.to_string()));
-                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                }
-                let _ = tx.send(Progress::Idle);
-            }
-
-            self.global_messages
-                .push(json!({"role": "assistant", "content": response}));
-            self.session
-                .append(json!({"event": "assistant_output", "content": response}))?;
-            self.scope.close();
-
-            // Record metrics
-            if let Some(ref mut collector) = self.metrics {
-                let m = timer.finish(
-                    turn_index, 0,     // steps
-                    0,     // tool calls
-                    0,     // healer retries
-                    false, // compaction fired
-                    false, // is_err
-                );
-                collector.record(m);
-            }
-
-            return Ok(response);
+            return Ok(answer.to_string());
         }
 
         self.session.append(
@@ -1097,6 +1047,29 @@ impl Engine {
         span.record("dataset.is_successful", is_ok);
 
         result
+    }
+
+    /// Answer without the model. This is no example of its work, so it gets no quality label.
+    async fn answer_greeting(
+        &mut self,
+        input: &str,
+        answer: &str,
+        stream_tx: &Option<ProgressSender>,
+    ) -> Result<()> {
+        tracing::Span::current().record("output", answer);
+        self.session
+            .append(json!({"event": "user_input", "content": input}))?;
+        self.session
+            .append(json!({"event": "end_turn", "content": answer}))?;
+        self.global_messages
+            .push(json!({"role": "user", "content": input}));
+        self.global_messages
+            .push(json!({"role": "assistant", "content": answer}));
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(Progress::Text(answer.to_string()));
+        }
+        self.scope.close();
+        Ok(())
     }
 
     /// Time, relevant memories and project facts for the current request.
@@ -1527,12 +1500,11 @@ mod tests {
     }
 
     #[test]
-    fn test_greetings_cache_entries() {
-        assert!(!GREETINGS.is_empty());
-        let greetings_keys: Vec<&str> = GREETINGS.iter().map(|(q, _)| *q).collect();
-        assert!(greetings_keys.contains(&"hi"));
-        assert!(greetings_keys.contains(&"hello"));
-        assert!(greetings_keys.contains(&"who are you"));
+    fn only_a_greeting_alone_needs_no_model() {
+        assert!(greeting("Hi!").unwrap().starts_with("Hello"));
+        assert!(greeting("Who are you?").unwrap().contains("harness"));
+        assert_eq!(greeting("hi, fix the bug"), None);
+        assert_eq!(greeting(""), None);
     }
 
     #[test]
