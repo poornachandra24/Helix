@@ -160,7 +160,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Every platform that is released, so that none fails for the first time in a release.
+        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
     env:
       HF_HOME: ${{ github.workspace }}/.hf_cache
     steps:
