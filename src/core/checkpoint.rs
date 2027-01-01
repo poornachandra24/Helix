@@ -5,11 +5,12 @@
 //! history are never touched. `/undo` restores the files a turn changed, skipping any that were
 //! modified since. Files ignored by git are not covered.
 
+use crate::tools::worktree::git_command;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 struct Turn {
     before: String,
@@ -35,9 +36,8 @@ pub struct UndoReport {
 impl Checkpoints {
     /// `None` when `workspace` is not inside a git repository.
     pub fn new(workspace: &Path) -> Option<Self> {
-        let out = Command::new("git")
+        let out = git_command(workspace)
             .args(["rev-parse", "--show-toplevel"])
-            .current_dir(workspace)
             .output()
             .ok()
             .filter(|o| o.status.success())?;
@@ -49,11 +49,10 @@ impl Checkpoints {
     }
 
     fn git(&self, index: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-        let mut child = Command::new("git")
+        let mut child = git_command(&self.repo_root)
             // Record and restore the exact bytes.
             .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args(args)
-            .current_dir(&self.repo_root)
             .env("GIT_INDEX_FILE", index)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -87,9 +86,8 @@ impl Checkpoints {
     fn snapshot(&self) -> Result<String> {
         let (_dir, index) = self.temp_index()?;
         // Starting from the real index lets git skip files it already knows are unchanged.
-        let real = Command::new("git")
+        let real = git_command(&self.repo_root)
             .args(["rev-parse", "--git-path", "index"])
-            .current_dir(&self.repo_root)
             .output()?;
         let real = self
             .repo_root
@@ -219,9 +217,8 @@ mod tests {
         assert!(!root.join("created.txt").exists());
         assert!(checkpoints.undo().unwrap().is_none());
 
-        let staged = Command::new("git")
+        let staged = git_command(root)
             .args(["diff", "--cached", "--name-only"])
-            .current_dir(root)
             .output()
             .unwrap();
         assert!(staged.stdout.is_empty(), "the user's index was touched");

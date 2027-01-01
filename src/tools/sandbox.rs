@@ -101,6 +101,7 @@ impl SandboxBackend for LocalSandbox {
             command
         };
         command.current_dir(plain(self.base_dir.clone()));
+        worktree::ignore_outer_repository(command.as_std_mut());
         // Python trusts a bytecode file if the source has the same size and second of change, which
         // edits by an agent can easily have.
         command.env("PYTHONDONTWRITEBYTECODE", "1");

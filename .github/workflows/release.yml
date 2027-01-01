@@ -157,8 +157,10 @@ jobs:
       - name: Rearrange Artifacts for Upload
         run: |
           mkdir -p release_files
-          find artifacts -name "helix-*" -exec cp {} release_files/ \;
-          ls -la release_files/
+          find artifacts -type f -name "helix-*" -exec cp {} release_files/ \;
+          cd release_files
+          ls -la
+          sha256sum --check *.sha256
 
       - name: Extract Release Notes from Changelog
         run: |
@@ -183,18 +185,18 @@ jobs:
               raise SystemExit(f"CHANGELOG.md has no section for {version}")
           '
 
-      - name: Create Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
-        with:
-          files: |
-            release_files/*.tar.gz
-            release_files/*.zip
-            release_files/*.sha256
-          draft: false
-          prerelease: false
-          body_path: release_notes.md
+      # The release exists as a draft if Release Please made it, and not if a tag was pushed by hand.
+      - name: Publish Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$(ls release_files | wc -l)" -eq 8
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes ""
+          fi
+          gh release upload "$TAG" release_files/* --clobber
+          gh release edit "$TAG" --notes-file release_notes.md --draft=false --latest
 
   docker-release:
     name: Build & Push Docker Image

@@ -34,10 +34,15 @@ jobs:
           BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
         run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
 
-      # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so start the build here.
+      # Release Please publishes the release at once, without any program in it. Hide it, so that
+      # installers keep using the previous one, until release.yml has built and tested the new one.
+      # A tag pushed with GITHUB_TOKEN does not trigger other workflows, so start that here.
       - name: Build Release Binaries
         if: steps.release.outputs.release_created == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.release.outputs.tag_name }}
-        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+        run: |
+          gh release edit "$TAG" --draft
+          gh workflow run release.yml --ref "$TAG"

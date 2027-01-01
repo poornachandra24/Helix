@@ -181,6 +181,16 @@ fn respond(stream: &mut TcpStream, status: &str, kind: &str, body: &str) {
     );
 }
 
+/// `git` in `dir`, also when the tests were started by a git hook, which would point it elsewhere.
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 struct Workspace {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -215,10 +225,7 @@ impl Workspace {
             &["add", "-A"],
             &["commit", "-qm", "init"],
         ] {
-            let ok = Command::new("git")
-                .args(args)
-                .current_dir(&ws.root)
-                .status();
+            let ok = git(&ws.root).args(args).status();
             assert!(ok.unwrap().success());
         }
         ws
@@ -540,6 +547,42 @@ fn worktree_never_overwrites_concurrent_edits() {
     assert!(text(&out).contains("f.txt"), "{}", text(&out));
 }
 
+/// Git sets `GIT_DIR` for hooks. Helix must still work on the repository it was started in.
+#[test]
+fn a_surrounding_git_hook_does_not_redirect_helix() {
+    for mode in ["local", "worktree"] {
+        let (ws, other) = (Workspace::git(), Workspace::git());
+        let commit = "git add -A && git commit -qm agent";
+        let model = Model::start(vec![
+            write("new.txt", "x"),
+            call("bash", json!({ "cmd": commit })),
+        ]);
+        ws.configure(&model, mode, "");
+        let out = ws
+            .helix(&["--yes"])
+            .env("GIT_DIR", other.root.join(".git"))
+            .env("GIT_INDEX_FILE", other.root.join(".git/index"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(ws.read("new.txt"), "x", "{mode}");
+        let log = git(&other.root)
+            .args(["log", "--all", "--format=%s"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).trim(),
+            "init",
+            "{mode}"
+        );
+        let status = git(&other.root)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(status.stdout.is_empty(), "{mode}: {status:?}");
+    }
+}
+
 // ── Robustness ──────────────────────────────────
 
 #[test]
@@ -813,9 +856,8 @@ fn swarm_conflicts_and_failures_are_reported_and_nothing_is_lost() {
     let other = if merged == "A\n" { "B\n" } else { "A\n" };
     let branch = report.split("git show ").nth(1).unwrap();
     let branch = branch.split(':').next().unwrap();
-    let shown = Command::new("git")
+    let shown = git(&ws.root)
         .args(["show", &format!("{branch}:f.txt")])
-        .current_dir(&ws.root)
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(shown.stdout).unwrap(), other);

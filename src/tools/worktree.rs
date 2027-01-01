@@ -10,12 +10,39 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Git sets these for its hooks. They take precedence over the current directory, so a program
+/// started from a hook would otherwise work on that repository wherever it runs git.
+const REPOSITORY_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
+/// Make `command` find the repository by its current directory.
+pub(crate) fn ignore_outer_repository(command: &mut Command) {
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
+}
+
+/// `git` for the repository that `dir` belongs to.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    ignore_outer_repository(&mut command);
+    command
+}
+
 pub(super) fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    let output = git_command(dir)
         // Files are copied and compared byte for byte.
         .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
         .args(args)
-        .current_dir(dir)
         .output()
         .context("Failed to run git")?;
     if !output.status.success() {
@@ -32,9 +59,8 @@ pub(super) fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>> {
 /// Whether git changes line endings in this repository, so that files may differ from what was
 /// committed without counting as changed.
 pub(crate) fn converts_line_endings(dir: &Path) -> bool {
-    let setting = Command::new("git")
+    let setting = git_command(dir)
         .args(["config", "--get", "core.autocrlf"])
-        .current_dir(dir)
         .output();
     setting.is_ok_and(|out| {
         matches!(

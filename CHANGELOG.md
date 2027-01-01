@@ -53,6 +53,7 @@ Helix is now described as what it is: an AI harness. You bring the model; Helix 
 ### Fixed
 *   Sandbox containers and commands that kept running after Helix exited or was cancelled.
 *   Windows: commands with double quotes, checks after edits, and line endings in worktrees and `/undo`.
+*   Started from a git hook, Helix could work on the wrong repository.
 *   Crashes when typing or previewing characters such as `é`.
 *   JSON examples in an answer were mistaken for tool calls, and words like "Error" in a file could abort a turn.
 *   Session summaries were visible in other workspaces.
