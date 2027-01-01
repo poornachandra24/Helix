@@ -28,7 +28,8 @@ if ([System.Environment]::Is64BitOperatingSystem) {
     # Check if ARM64
     $ProcessorArch = $env:PROCESSOR_ARCHITECTURE
     if ($ProcessorArch -eq "ARM64") {
-        $Arch = "aarch64"
+        # No native ARM64 build yet; Windows 11 runs the x64 binary under emulation.
+        Write-Host "${Yellow}Note: installing the x64 build, which runs under emulation on ARM64.${NC}"
     }
 } else {
     Write-Error "Error: 32-bit Windows is not supported."
@@ -43,8 +44,7 @@ Write-Host "${Cyan}• Querying latest release from GitHub...${NC}"
 try {
     $ReleaseInfo = Invoke-RestMethod -Uri $GithubApi -UseBasicParsing
     $Tag = $ReleaseInfo.tag_name
-    # Search for asset containing target triplet
-    $Asset = $ReleaseInfo.assets | Where-Object { $_.name -like "*$TargetTriplet*" } | Select-Object -First 1
+    $Asset = $ReleaseInfo.assets | Where-Object { $_.name -eq "helix-$TargetTriplet.zip" } | Select-Object -First 1
     $DownloadUrl = $Asset.browser_download_url
 } catch {
     # Check if this is a 404 error (No release published yet)
@@ -77,6 +77,22 @@ try {
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipFile -UseBasicParsing
 } catch {
     Write-Error "Error: Failed to download release asset from $DownloadUrl"
+    exit 1
+}
+
+# Verify the checksum published with the release
+Write-Host "${Cyan}• Verifying checksum...${NC}"
+$HashFile = Join-Path $TempDir "helix.zip.sha256"
+try {
+    Invoke-WebRequest -Uri "$DownloadUrl.sha256" -OutFile $HashFile -UseBasicParsing
+} catch {
+    Write-Error "Error: Could not download the checksum for this release. Not installing."
+    exit 1
+}
+$Expected = ((Get-Content $HashFile -Raw).Trim() -split "\s+")[0]
+$Actual = (Get-FileHash $ZipFile -Algorithm SHA256).Hash
+if ($Expected -ne $Actual) {
+    Write-Error "Error: Checksum mismatch. The download is corrupt or was tampered with."
     exit 1
 }
 
@@ -133,5 +149,5 @@ if ($Response -match "^[yY](es)?$") {
 } else {
     Write-Host "`nTo get started, open a new terminal and run:"
     Write-Host "  ${Bold}helix${NC}`n"
-    Write-Host "Have fun with your self-evolving CLI agent! 🚀`n"
+    Write-Host "Happy hacking! 🚀`n"
 }

@@ -12,6 +12,7 @@ use futures_util::StreamExt;
 
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{ApiFormat, AppConfig, Provider};
@@ -35,8 +36,58 @@ pub enum ModelResponse {
     ToolCalls(Vec<ToolCall>, Value),
     /// The model has finished and returned a final answer.
     EndTurn(String),
+    /// The answer was cut off by the output token limit; the text is what arrived so far.
+    Truncated(String),
     /// The model returned malformed tool-call JSON — triggers the Local Healer.
     ParseError { raw_text: String, error: String },
+}
+
+/// Token counts reported by the provider. Zero when a provider does not report them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    /// The part of `input` that was served from the provider's prompt cache.
+    pub cached: u64,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: TokenUsage) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cached += other.cached;
+    }
+
+    /// Usage accumulated since an earlier reading.
+    pub fn since(self, earlier: TokenUsage) -> TokenUsage {
+        TokenUsage {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            cached: self.cached.saturating_sub(earlier.cached),
+        }
+    }
+
+    fn from_response(resp: &Value, format: &ApiFormat) -> Option<Self> {
+        let read = |v: &Value| v.as_u64().unwrap_or(0);
+        match format {
+            ApiFormat::OpenAiCompatible => {
+                let usage = resp.get("usage").filter(|u| u.is_object())?;
+                Some(Self {
+                    input: read(&usage["prompt_tokens"]),
+                    output: read(&usage["completion_tokens"]),
+                    cached: read(&usage["prompt_tokens_details"]["cached_tokens"]),
+                })
+            }
+            ApiFormat::OllamaNative => {
+                resp.get("eval_count")?;
+                Some(Self {
+                    input: read(&resp["prompt_eval_count"]),
+                    output: read(&resp["eval_count"]),
+                    cached: 0,
+                })
+            }
+        }
+    }
 }
 
 // ──────────────────────────────────────────────
@@ -61,6 +112,12 @@ pub trait ModelAdapter: Send + Sync {
     fn provider_name(&self) -> &str;
     fn model_name(&self) -> &str;
     fn set_thinking_level(&self, _level: Option<String>) {}
+    /// Tell the backend how large a context Helix budgets for.
+    fn set_context_window(&self, _tokens: usize) {}
+    /// Tokens used by every call made through this adapter so far.
+    fn usage(&self) -> TokenUsage {
+        TokenUsage::default()
+    }
 }
 
 // ──────────────────────────────────────────────
@@ -72,6 +129,42 @@ pub struct OpenAiCompatibleAdapter {
     client: Client,
     resolved_provider: tokio::sync::Mutex<Option<Provider>>,
     thinking_level: std::sync::RwLock<Option<String>>,
+    context_window: AtomicUsize,
+    usage: std::sync::Mutex<TokenUsage>,
+    /// Optional request fields this provider has rejected; not sent again.
+    rejected_fields: std::sync::RwLock<Vec<&'static str>>,
+}
+
+/// Request fields that are useful but not essential. If a provider answers 400 naming one of
+/// them, the request is repeated without it.
+const OPTIONAL_FIELDS: [&str; 3] = ["stream_options", "temperature", "reasoning_effort"];
+
+/// Fields starting with `_` are Helix's own notes on a message and never leave the process.
+fn strip_private_fields(message: &mut Value) {
+    if let Some(map) = message.as_object_mut() {
+        map.retain(|key, _| !key.starts_with('_'));
+    }
+}
+
+/// Some backends omit tool call ids; the conversation format needs unique ones.
+fn new_call_id() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "call_{:x}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn call_id_or_new(id: Option<&str>) -> String {
+    match id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => new_call_id(),
+    }
+}
+
+fn tool_names(tools: &[ToolDescriptor]) -> Vec<String> {
+    tools.iter().map(|t| t.name.clone()).collect()
 }
 
 impl OpenAiCompatibleAdapter {
@@ -87,6 +180,9 @@ impl OpenAiCompatibleAdapter {
             client,
             resolved_provider: tokio::sync::Mutex::new(None),
             thinking_level: std::sync::RwLock::new(level),
+            context_window: AtomicUsize::new(0),
+            usage: std::sync::Mutex::new(TokenUsage::default()),
+            rejected_fields: std::sync::RwLock::new(Vec::new()),
         }
     }
 
@@ -127,6 +223,7 @@ impl OpenAiCompatibleAdapter {
                 let mut msgs = vec![json!({"role": "system", "content": system_prompt})];
                 for m in messages {
                     let mut modified = m.clone();
+                    strip_private_fields(&mut modified);
                     if let Some(tool_calls) = modified
                         .get_mut("tool_calls")
                         .and_then(|v| v.as_array_mut())
@@ -160,10 +257,16 @@ impl OpenAiCompatibleAdapter {
                 let mut payload = json!({
                     "model":       self.config.active_model,
                     "messages":    msgs,
-                    "tools":       openai_tools,
                     "temperature": 0.1,
                     "stream":      streaming,
                 });
+                // Several providers reject an empty tools array.
+                if !openai_tools.is_empty() {
+                    payload["tools"] = json!(openai_tools);
+                }
+                if streaming {
+                    payload["stream_options"] = json!({ "include_usage": true });
+                }
 
                 let active_level = self.thinking_level.read().ok().and_then(|r| r.clone());
                 if let Some(level) = &active_level {
@@ -187,6 +290,11 @@ impl OpenAiCompatibleAdapter {
                         }
                     }
                 }
+                if let (Ok(rejected), Some(map)) =
+                    (self.rejected_fields.read(), payload.as_object_mut())
+                {
+                    map.retain(|key, _| !rejected.contains(&key.as_str()));
+                }
 
                 payload
             }
@@ -194,6 +302,7 @@ impl OpenAiCompatibleAdapter {
                 let mut msgs = vec![json!({"role": "system", "content": system_prompt})];
                 for m in messages {
                     let mut modified = m.clone();
+                    strip_private_fields(&mut modified);
                     if let Some(tool_calls) = modified
                         .get_mut("tool_calls")
                         .and_then(|v| v.as_array_mut())
@@ -251,22 +360,97 @@ impl OpenAiCompatibleAdapter {
                     })
                     .collect();
 
-                let payload = json!({
+                let mut payload = json!({
                     "model":    self.config.active_model,
                     "messages": msgs,
-                    "tools":    ollama_tools,
                     "stream":   streaming,
                     "options":  { "temperature": 0.1 },
                 });
+                if !ollama_tools.is_empty() {
+                    payload["tools"] = json!(ollama_tools);
+                }
+                // Without this Ollama falls back to its own small default and silently drops
+                // the start of the prompt.
+                let window = self.context_window.load(Ordering::Relaxed);
+                if window > 0 {
+                    payload["options"]["num_ctx"] = json!(window);
+                }
 
                 payload
             }
         }
     }
 
+    /// Turn an HTTP error into something the user can act on.
+    async fn explain_status(
+        &self,
+        provider: &Provider,
+        status: reqwest::StatusCode,
+        body: &str,
+    ) -> anyhow::Error {
+        let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+        let detail = parsed["error"]["message"]
+            .as_str()
+            .or(parsed["error"].as_str())
+            .or(parsed[0]["error"]["message"].as_str())
+            .unwrap_or(body)
+            .trim();
+        let detail = crate::tools::output::preview(detail, 500);
+        let name = &provider.name;
+        let model = &self.config.active_model;
+        let hint = match status.as_u16() {
+            401 | 403 => format!("\nCheck the API key for {name} with `helix config`."),
+            404 if provider.api_format == ApiFormat::OllamaNative => {
+                let url = format!("{}/api/tags", provider.base_url.trim_end_matches('/'));
+                let installed: Value = match self.client.get(url).send().await {
+                    Ok(resp) => resp.json().await.unwrap_or_default(),
+                    Err(_) => Value::Null,
+                };
+                let names: Vec<&str> = installed["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["name"].as_str())
+                    .collect();
+                if names.is_empty() {
+                    format!("\nInstall it with `ollama pull {model}`.")
+                } else {
+                    format!(
+                        "\nInstall it with `ollama pull {model}`, or choose an installed model with `helix config` or --model: {}",
+                        names.join(", ")
+                    )
+                }
+            }
+            404 => format!(
+                "\nCheck that {name} offers the model '{model}' and that its address is right (`helix config`)."
+            ),
+            429 => {
+                "\nYou have reached a rate or spending limit. Wait a little or use another model."
+                    .to_string()
+            }
+            _ => String::new(),
+        };
+        anyhow::anyhow!("{name} answered {status}: {detail}{hint}")
+    }
+
+    fn record_usage(&self, usage: TokenUsage) {
+        if let Ok(mut total) = self.usage.lock() {
+            total.add(usage);
+        }
+        let span = tracing::Span::current();
+        span.record("gen_ai.usage.input_tokens", usage.input);
+        span.record("gen_ai.usage.output_tokens", usage.output);
+        span.record("gen_ai.usage.total_tokens", usage.input + usage.output);
+    }
+
     /// Parse a complete (non-streaming) response from either format.
-    fn parse_response(&self, resp: &Value, format: &ApiFormat) -> Result<ModelResponse> {
-        if let Some(err) = resp.get("error") {
+    fn parse_response(
+        &self,
+        resp: &Value,
+        format: &ApiFormat,
+        tools: &[String],
+    ) -> Result<ModelResponse> {
+        if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
             let msg = err["message"]
                 .as_str()
                 .or_else(|| err.as_str())
@@ -278,6 +462,11 @@ impl OpenAiCompatibleAdapter {
             ApiFormat::OpenAiCompatible => &resp["choices"][0]["message"],
             ApiFormat::OllamaNative => &resp["message"],
         };
+
+        let cut_off = match format {
+            ApiFormat::OpenAiCompatible => &resp["choices"][0]["finish_reason"],
+            ApiFormat::OllamaNative => &resp["done_reason"],
+        } == "length";
 
         // ── Tool calls ────────────────────────────────────────────
         if let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array())
@@ -293,7 +482,7 @@ impl OpenAiCompatibleAdapter {
                         Err(e) => {
                             return Ok(ModelResponse::ParseError {
                                 raw_text: args_str.to_string(),
-                                error: format!("Failed to parse tool args: {}", e),
+                                error: tool_args_error(&e, cut_off),
                             });
                         }
                     }
@@ -304,7 +493,7 @@ impl OpenAiCompatibleAdapter {
                 };
 
                 calls.push(ToolCall {
-                    id: tc["id"].as_str().unwrap_or("0").to_string(),
+                    id: call_id_or_new(tc["id"].as_str()),
                     name: func["name"].as_str().unwrap_or("").to_string(),
                     args,
                 });
@@ -338,15 +527,20 @@ impl OpenAiCompatibleAdapter {
         let text = message["content"].as_str().unwrap_or("").to_string();
 
         // Markdown fallback: extract tool call from ```json block
-        if let Some(resp) = self.try_parse_markdown_tool_call(&text) {
+        if let Some(resp) = self.try_parse_markdown_tool_call(&text, tools) {
             return Ok(resp);
         }
 
-        Ok(ModelResponse::EndTurn(text))
+        Ok(if cut_off {
+            ModelResponse::Truncated(text)
+        } else {
+            ModelResponse::EndTurn(text)
+        })
     }
 
-    /// Extract a tool call from a ```json ... ``` block in model output.
-    fn try_parse_markdown_tool_call(&self, text: &str) -> Option<ModelResponse> {
+    /// Extract a tool call from a ```json ... ``` block in model output. Only a block naming one
+    /// of `tools` counts: an answer that merely shows some JSON is still an answer.
+    fn try_parse_markdown_tool_call(&self, text: &str, tools: &[String]) -> Option<ModelResponse> {
         if !text.contains("```json") {
             return None;
         }
@@ -357,13 +551,16 @@ impl OpenAiCompatibleAdapter {
         match serde_json::from_str::<Value>(json_str) {
             Ok(parsed) => {
                 let name = parsed.get("name")?.as_str()?.to_string();
+                if !tools.contains(&name) {
+                    return None;
+                }
                 let args = parsed
                     .get("arguments")
                     .or_else(|| parsed.get("args"))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let calls = vec![ToolCall {
-                    id: "md-0".into(),
+                    id: new_call_id(),
                     name,
                     args,
                 }];
@@ -384,6 +581,12 @@ impl OpenAiCompatibleAdapter {
                 });
                 Some(ModelResponse::ToolCalls(calls, normalized_message))
             }
+            Err(_)
+                if !json_str.contains("\"arg")
+                    || !tools.iter().any(|t| json_str.contains(&format!("\"{t}\""))) =>
+            {
+                None
+            }
             Err(e) => Some(ModelResponse::ParseError {
                 raw_text: text.to_string(),
                 error: format!("Invalid JSON in markdown block: {}", e),
@@ -395,13 +598,11 @@ impl OpenAiCompatibleAdapter {
         &self,
         line: &str,
         format: &ApiFormat,
-        full_text: &mut String,
-        full_reasoning: &mut String,
-        acc_tool_calls: &mut Vec<AccumulatedToolCall>,
+        state: &mut StreamState,
         stream_tx: &Option<UnboundedSender<String>>,
     ) -> Result<()> {
-        let json_str = if line.starts_with("data: ") {
-            let content = line.strip_prefix("data: ").unwrap().trim();
+        let json_str = if let Some(content) = line.strip_prefix("data:") {
+            let content = content.trim();
             if content == "[DONE]" {
                 return Ok(());
             }
@@ -420,12 +621,16 @@ impl OpenAiCompatibleAdapter {
         };
 
         // Extract error
-        if let Some(err) = parsed.get("error") {
+        if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
             let msg = err["message"]
                 .as_str()
                 .or_else(|| err.as_str())
                 .unwrap_or("unknown API error");
             anyhow::bail!("API error in stream: {}", msg);
+        }
+
+        if let Some(usage) = TokenUsage::from_response(&parsed, format) {
+            state.usage = Some(usage);
         }
 
         match format {
@@ -434,6 +639,7 @@ impl OpenAiCompatibleAdapter {
                     && !choices.is_empty()
                 {
                     let delta = &choices[0]["delta"];
+                    state.cut_off |= choices[0]["finish_reason"] == "length";
 
                     // Reasoning/Thinking content
                     if let Some(reasoning) = delta
@@ -443,7 +649,7 @@ impl OpenAiCompatibleAdapter {
                         .and_then(|v| v.as_str())
                         && !reasoning.is_empty()
                     {
-                        full_reasoning.push_str(reasoning);
+                        state.reasoning.push_str(reasoning);
                         if let Some(tx) = stream_tx {
                             let _ = tx.send(format!("\x1b[H{}", reasoning));
                         }
@@ -451,7 +657,7 @@ impl OpenAiCompatibleAdapter {
 
                     // Text content
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                        full_text.push_str(content);
+                        state.text.push_str(content);
                         if let Some(tx) = stream_tx {
                             let _ = tx.send(content.to_string());
                         }
@@ -462,29 +668,31 @@ impl OpenAiCompatibleAdapter {
                         for tc in tool_calls {
                             let idx =
                                 tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            if idx >= acc_tool_calls.len() {
-                                acc_tool_calls.resize(idx + 1, AccumulatedToolCall::default());
+                            if idx >= state.tool_calls.len() {
+                                state
+                                    .tool_calls
+                                    .resize(idx + 1, AccumulatedToolCall::default());
                             }
 
                             if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                                acc_tool_calls[idx].id = Some(id.to_string());
+                                state.tool_calls[idx].id = Some(id.to_string());
                             }
                             if let Some(sig) = tc
                                 .get("thought_signature")
                                 .or_else(|| tc.get("thoughtSignature"))
                                 .and_then(|v| v.as_str())
                             {
-                                acc_tool_calls[idx].thought_signature = Some(sig.to_string());
+                                state.tool_calls[idx].thought_signature = Some(sig.to_string());
                             }
                             if let Some(extra) = tc.get("extra_content") {
-                                acc_tool_calls[idx].extra_content = Some(extra.clone());
+                                state.tool_calls[idx].extra_content = Some(extra.clone());
                             }
                             if let Some(func) = tc.get("function") {
                                 if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                                    acc_tool_calls[idx].name = Some(name.to_string());
+                                    state.tool_calls[idx].name = Some(name.to_string());
                                 }
                                 if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
-                                    acc_tool_calls[idx].arguments.push_str(args);
+                                    state.tool_calls[idx].arguments.push_str(args);
                                 }
                             }
                         }
@@ -493,21 +701,23 @@ impl OpenAiCompatibleAdapter {
             }
             ApiFormat::OllamaNative => {
                 let message = &parsed["message"];
+                state.cut_off |= parsed["done_reason"] == "length";
                 if let Some(reasoning) = message
                     .get("reasoning_content")
                     .or_else(|| message.get("reasoning"))
+                    .or_else(|| message.get("thinking"))
                     .or_else(|| message.get("thought"))
                     .and_then(|v| v.as_str())
                     && !reasoning.is_empty()
                 {
-                    full_reasoning.push_str(reasoning);
+                    state.reasoning.push_str(reasoning);
                     if let Some(tx) = stream_tx {
                         let _ = tx.send(format!("\x1b[H{}", reasoning));
                     }
                 }
 
                 if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
-                    full_text.push_str(content);
+                    state.text.push_str(content);
                     if let Some(tx) = stream_tx {
                         let _ = tx.send(content.to_string());
                     }
@@ -528,7 +738,7 @@ impl OpenAiCompatibleAdapter {
                             .unwrap_or("")
                             .to_string();
 
-                        acc_tool_calls.push(AccumulatedToolCall {
+                        state.tool_calls.push(AccumulatedToolCall {
                             id: Some(id),
                             name: Some(name),
                             arguments: args_str,
@@ -542,6 +752,24 @@ impl OpenAiCompatibleAdapter {
 
         Ok(())
     }
+}
+
+fn tool_args_error(error: &serde_json::Error, cut_off: bool) -> String {
+    if cut_off {
+        "The tool call was cut off by the output token limit. Make a smaller call: write long files in several steps.".to_string()
+    } else {
+        format!("Failed to parse tool args: {error}")
+    }
+}
+
+/// Everything collected while reading a streamed response.
+#[derive(Default)]
+struct StreamState {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<AccumulatedToolCall>,
+    usage: Option<TokenUsage>,
+    cut_off: bool,
 }
 
 #[derive(Default, Clone)]
@@ -592,7 +820,8 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         let api_key = provider.api_key.as_deref();
 
         let streaming = stream_tx.is_some();
-        let payload = self.build_payload(system_prompt, messages, tools, format, streaming);
+        let known_tools = tool_names(&tools);
+        let mut payload = self.build_payload(system_prompt, messages, tools, format, streaming);
 
         tracing::debug!(endpoint = %endpoint, "Calling model");
 
@@ -638,6 +867,22 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                         );
                     }
 
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && attempt < MAX_HTTP_RETRIES
+                        && let Some(field) = OPTIONAL_FIELDS
+                            .into_iter()
+                            .find(|f| payload.get(f).is_some() && body.contains(f))
+                    {
+                        tracing::warn!(field, "Provider rejected an optional field; retrying");
+                        if let Some(map) = payload.as_object_mut() {
+                            map.remove(field);
+                        }
+                        if let Ok(mut rejected) = self.rejected_fields.write() {
+                            rejected.push(field);
+                        }
+                        continue;
+                    }
+
                     let is_transient = matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
                     if is_transient && attempt < MAX_HTTP_RETRIES {
                         let wait_secs = retry_after_secs.unwrap_or(1u64 << attempt).min(30);
@@ -647,14 +892,17 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                             wait_secs,
                             "Transient HTTP error; retrying"
                         );
+                        if let Some(tx) = &stream_tx {
+                            let _ = tx.send(format!(
+                                "\x1b[S{} answered {}; trying again in {wait_secs}s",
+                                provider.name,
+                                status.as_u16()
+                            ));
+                        }
                         tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                         continue;
                     }
-                    last_err = Some(anyhow::anyhow!(
-                        "API returned error status {}: {}",
-                        status,
-                        body
-                    ));
+                    last_err = Some(self.explain_status(&provider, status, &body).await);
                     break;
                 }
                 Err(e) => {
@@ -666,10 +914,28 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                             wait_secs,
                             "Transient request error; retrying"
                         );
+                        if let Some(tx) = &stream_tx {
+                            let _ = tx.send(format!(
+                                "\x1b[SCannot reach {}; trying again in {wait_secs}s",
+                                provider.name
+                            ));
+                        }
                         tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
                         continue;
                     }
-                    last_err = Some(e.into());
+                    last_err = Some(if e.is_connect() {
+                        let hint = match provider.api_format {
+                            ApiFormat::OllamaNative => "Start it with `ollama serve`",
+                            _ => "Check your connection and the address in `helix config`",
+                        };
+                        anyhow::anyhow!(
+                            "Cannot reach {} at {}. {hint}.",
+                            provider.name,
+                            provider.base_url
+                        )
+                    } else {
+                        e.into()
+                    });
                     break;
                 }
             }
@@ -686,9 +952,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
 
         if streaming {
             let mut stream = resp_val.bytes_stream();
-            let mut full_text = String::new();
-            let mut full_reasoning = String::new();
-            let mut acc_tool_calls: Vec<AccumulatedToolCall> = Vec::new();
+            let mut state = StreamState::default();
             let mut line_buf = Vec::new();
 
             while let Some(chunk_res) = stream.next().await {
@@ -698,14 +962,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                         let line = String::from_utf8_lossy(&line_buf).to_string();
                         line_buf.clear();
                         if !line.trim().is_empty() {
-                            self.process_stream_line(
-                                &line,
-                                format,
-                                &mut full_text,
-                                &mut full_reasoning,
-                                &mut acc_tool_calls,
-                                &stream_tx,
-                            )?;
+                            self.process_stream_line(&line, format, &mut state, &stream_tx)?;
                         }
                     } else {
                         line_buf.push(byte);
@@ -715,23 +972,27 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
             if !line_buf.is_empty() {
                 let line = String::from_utf8_lossy(&line_buf).to_string();
                 if !line.trim().is_empty() {
-                    self.process_stream_line(
-                        &line,
-                        format,
-                        &mut full_text,
-                        &mut full_reasoning,
-                        &mut acc_tool_calls,
-                        &stream_tx,
-                    )?;
+                    self.process_stream_line(&line, format, &mut state, &stream_tx)?;
                 }
             }
+
+            if let Some(usage) = state.usage {
+                self.record_usage(usage);
+            }
+            let StreamState {
+                text: full_text,
+                reasoning: full_reasoning,
+                tool_calls: acc_tool_calls,
+                cut_off,
+                ..
+            } = state;
 
             if !acc_tool_calls.is_empty() {
                 let mut calls = Vec::new();
                 let mut tool_calls_json = Vec::new();
-                for (idx, atc) in acc_tool_calls.into_iter().enumerate() {
+                for atc in acc_tool_calls {
                     let name = atc.name.clone().unwrap_or_default();
-                    let id = atc.id.clone().unwrap_or_else(|| format!("call_{}", idx));
+                    let id = call_id_or_new(atc.id.as_deref());
                     let args_str = atc.arguments.trim();
                     let args = if args_str.is_empty() {
                         json!({})
@@ -741,7 +1002,7 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                             Err(e) => {
                                 return Ok(ModelResponse::ParseError {
                                     raw_text: args_str.to_string(),
-                                    error: format!("Failed to parse tool args: {}", e),
+                                    error: tool_args_error(&e, cut_off),
                                 });
                             }
                         }
@@ -780,7 +1041,8 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                 );
                 Ok(ModelResponse::ToolCalls(calls, normalized_message))
             } else {
-                if let Some(mut resp) = self.try_parse_markdown_tool_call(&full_text) {
+                if let Some(mut resp) = self.try_parse_markdown_tool_call(&full_text, &known_tools)
+                {
                     if !full_reasoning.is_empty()
                         && let ModelResponse::ToolCalls(_, ref mut norm) = resp
                     {
@@ -788,6 +1050,10 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                     }
                     tracing::Span::current().record("response_type", "markdown_tool_call");
                     return Ok(resp);
+                }
+                if cut_off {
+                    tracing::Span::current().record("response_type", "truncated");
+                    return Ok(ModelResponse::Truncated(full_text));
                 }
                 tracing::Span::current().record("response_type", "end_turn");
                 Ok(ModelResponse::EndTurn(full_text))
@@ -797,19 +1063,11 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
             tracing::debug!(response = %resp, "Raw model response");
 
             let span = tracing::Span::current();
-            if let Some(usage) = resp.get("usage") {
-                if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                    span.record("gen_ai.usage.input_tokens", prompt);
-                }
-                if let Some(completion) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                    span.record("gen_ai.usage.output_tokens", completion);
-                }
-                if let Some(total) = usage.get("total_tokens").and_then(|v| v.as_u64()) {
-                    span.record("gen_ai.usage.total_tokens", total);
-                }
+            if let Some(usage) = TokenUsage::from_response(&resp, format) {
+                self.record_usage(usage);
             }
 
-            let model_response = self.parse_response(&resp, format)?;
+            let model_response = self.parse_response(&resp, format, &known_tools)?;
             match &model_response {
                 ModelResponse::EndTurn(_) => {
                     span.record("response_type", "end_turn");
@@ -820,20 +1078,11 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
                         format!("tool_calls({})", calls.len()).as_str(),
                     );
                 }
+                ModelResponse::Truncated(_) => {
+                    span.record("response_type", "truncated");
+                }
                 ModelResponse::ParseError { .. } => {
                     span.record("response_type", "parse_error");
-                }
-            }
-
-            // Replay text through the streaming channel so the REPL gets a
-            // typewriter effect without requiring real SSE parsing.
-            if let (ModelResponse::EndTurn(text), Some(tx)) = (&model_response, stream_tx) {
-                // Split on whitespace boundaries to send word-sized chunks.
-                // split_inclusive keeps the delimiter (space/newline) with the preceding word.
-                for chunk in text.split_inclusive(|c: char| c.is_whitespace()) {
-                    if tx.send(chunk.to_string()).is_err() {
-                        break; // receiver dropped (Ctrl-C)
-                    }
                 }
             }
 
@@ -851,6 +1100,12 @@ impl ModelAdapter for OpenAiCompatibleAdapter {
         if let Ok(mut w) = self.thinking_level.write() {
             *w = level;
         }
+    }
+    fn set_context_window(&self, tokens: usize) {
+        self.context_window.store(tokens, Ordering::Relaxed);
+    }
+    fn usage(&self) -> TokenUsage {
+        self.usage.lock().map(|u| *u).unwrap_or_default()
     }
 }
 
@@ -876,7 +1131,7 @@ mod tests {
         });
 
         let parsed = adapter
-            .parse_response(&resp, &ApiFormat::OpenAiCompatible)
+            .parse_response(&resp, &ApiFormat::OpenAiCompatible, &[])
             .unwrap();
         match parsed {
             ModelResponse::EndTurn(text) => {
@@ -907,7 +1162,7 @@ mod tests {
         });
 
         let parsed = adapter
-            .parse_response(&resp, &ApiFormat::OpenAiCompatible)
+            .parse_response(&resp, &ApiFormat::OpenAiCompatible, &[])
             .unwrap();
         match parsed {
             ModelResponse::ToolCalls(calls, msg) => {
@@ -937,7 +1192,7 @@ I will inspect the project file now.
 "#;
 
         let parsed = adapter
-            .try_parse_markdown_tool_call(markdown)
+            .try_parse_markdown_tool_call(markdown, &["read_file".to_string()])
             .expect("Should extract markdown tool call");
         match parsed {
             ModelResponse::ToolCalls(calls, _) => {
@@ -959,7 +1214,7 @@ I will inspect the project file now.
             }
         });
 
-        let result = adapter.parse_response(&resp, &ApiFormat::OpenAiCompatible);
+        let result = adapter.parse_response(&resp, &ApiFormat::OpenAiCompatible, &[]);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Quota exceeded"));
     }
@@ -968,23 +1223,14 @@ I will inspect the project file now.
     fn test_stream_line_preserves_reasoning_content() {
         let adapter = make_test_adapter();
         let line = r#"data: {"choices":[{"delta":{"reasoning_content":"Step 1: Check files. "}}]}"#;
-        let mut full_text = String::new();
-        let mut full_reasoning = String::new();
-        let mut tool_calls = Vec::new();
+        let mut state = StreamState::default();
 
         adapter
-            .process_stream_line(
-                line,
-                &ApiFormat::OpenAiCompatible,
-                &mut full_text,
-                &mut full_reasoning,
-                &mut tool_calls,
-                &None,
-            )
+            .process_stream_line(line, &ApiFormat::OpenAiCompatible, &mut state, &None)
             .expect("Should process line successfully");
 
-        assert_eq!(full_reasoning, "Step 1: Check files. ");
-        assert!(full_text.is_empty());
+        assert_eq!(state.reasoning, "Step 1: Check files. ");
+        assert!(state.text.is_empty());
     }
 
     #[test]
@@ -1013,5 +1259,63 @@ I will inspect the project file now.
             "Inspect this screenshot"
         );
         assert_eq!(ollama_payload["messages"][1]["images"], json!(["AAAA"]));
+    }
+
+    #[test]
+    fn test_json_in_an_answer_is_not_a_tool_call() {
+        let adapter = make_test_adapter();
+        let tools = vec!["read_file".to_string()];
+        for answer in [
+            "Your manifest:\n```json\n{\"name\": \"my-app\", \"version\": \"1.0\"}\n```",
+            "Example with comments:\n```json\n{ // broken\n  \"a\": 1 }\n```",
+        ] {
+            assert!(
+                adapter
+                    .try_parse_markdown_tool_call(answer, &tools)
+                    .is_none()
+            );
+        }
+        let broken = "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": }\n```";
+        assert!(matches!(
+            adapter.try_parse_markdown_tool_call(broken, &tools),
+            Some(ModelResponse::ParseError { .. })
+        ));
+    }
+
+    #[test]
+    fn test_payload_hides_private_fields_and_empty_tools() {
+        let adapter = make_test_adapter();
+        adapter.set_context_window(8_192);
+        let msgs = vec![json!({"role": "user", "content": "x", "_input": "raw"})];
+        let openai = adapter.build_payload("s", &msgs, vec![], &ApiFormat::OpenAiCompatible, true);
+        assert!(openai["messages"][1].get("_input").is_none());
+        assert!(openai.get("tools").is_none());
+        assert_eq!(openai["stream_options"]["include_usage"], true);
+
+        let ollama = adapter.build_payload("s", &msgs, vec![], &ApiFormat::OllamaNative, true);
+        assert_eq!(ollama["options"]["num_ctx"], 8_192);
+        assert!(ollama["messages"][1].get("_input").is_none());
+    }
+
+    #[test]
+    fn test_stream_usage_truncation_and_null_error() {
+        let adapter = make_test_adapter();
+        let mut state = StreamState::default();
+        for line in [
+            r#"data: {"error":null,"choices":[{"delta":{"content":"half"},"finish_reason":"length"}]}"#,
+            r#"data:{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+            "data: [DONE]",
+        ] {
+            adapter
+                .process_stream_line(line, &ApiFormat::OpenAiCompatible, &mut state, &None)
+                .unwrap();
+        }
+        assert!(state.cut_off && state.text == "half");
+        let expected = TokenUsage {
+            input: 10,
+            output: 3,
+            cached: 4,
+        };
+        assert_eq!(state.usage, Some(expected));
     }
 }

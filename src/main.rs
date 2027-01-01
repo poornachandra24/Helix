@@ -1,10 +1,11 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use helix::tools::{policy, sandbox};
 use helix::{cli, config};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Helix — autonomous AI agent CLI", long_about = None)]
+#[command(author, version, about = "Helix, a general-purpose AI harness you run on your own machine and can inspect", long_about = None)]
 struct Args {
     #[command(subcommand)]
     cmd: Option<Command>,
@@ -21,9 +22,21 @@ struct Args {
     #[arg(long, short)]
     resume: Option<String>,
 
+    /// Resume the most recent session of this directory
+    #[arg(long = "continue", short = 'c', conflicts_with = "resume")]
+    continue_last: bool,
+
     /// Enable Logfire OpenTelemetry tracing
     #[arg(long, alias = "logfire")]
     trace: bool,
+
+    /// Let file tools read and write outside the current directory (local and worktree sandboxes)
+    #[arg(long, global = true)]
+    allow_outside_workspace: bool,
+
+    /// Start the MCP servers in this project's mcp_config.json without asking
+    #[arg(long, global = true)]
+    trust_project_mcp: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -72,6 +85,14 @@ enum Command {
         /// Disable secondary LLM self-reflection calls to minimize harness tax
         #[arg(long)]
         no_reflection: bool,
+
+        /// Do not run the project's tests after code changes
+        #[arg(long)]
+        no_verify: bool,
+
+        /// Split the goal among parallel subagents
+        #[arg(long)]
+        swarm: bool,
 
         /// Maximum agent tool loop iterations (default: 30, 0 for unlimited)
         #[arg(long, default_value_t = 30)]
@@ -146,9 +167,26 @@ fn perform_uninstall() -> Result<()> {
     Ok(())
 }
 
+/// `helix "fix the failing test"` means `helix run "fix the failing test"`.
+fn with_implied_run(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let is_goal = args
+        .get(1)
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| !a.starts_with('-') && a.trim().contains(char::is_whitespace));
+    if is_goal {
+        args.insert(1, "run".into());
+    }
+    args
+}
+
+fn main() -> Result<()> {
+    helix::return_freed_memory();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+async fn run() -> Result<()> {
+    let args = Args::parse_from(with_implied_run(std::env::args_os().collect()));
 
     // Check for uninstall flag or subcommand first before loading config
     let is_uninstall = args.uninstall || matches!(args.cmd, Some(Command::Uninstall));
@@ -158,6 +196,14 @@ async fn main() -> Result<()> {
     }
 
     let mut app_config = config::load_config()?;
+    policy::set_config_rules(app_config.permissions.clone());
+    helix::tools::confine::set_config(app_config.confine.clone());
+    if args.allow_outside_workspace || cli::helpers::env_flag("HELIX_ALLOW_OUTSIDE_WORKSPACE") {
+        sandbox::set_allow_outside_workspace(true);
+    }
+    if args.trust_project_mcp {
+        cli::helpers::trust_project_mcp();
+    }
 
     // Check if --trace was set on CLI
     let trace_cli = args.trace || matches!(&args.cmd, Some(Command::Run { trace: true, .. }));
@@ -181,9 +227,19 @@ async fn main() -> Result<()> {
     let resume_id = args.resume.clone().or_else(|| match &args.cmd {
         Some(Command::Chat { resume }) => resume.clone(),
         Some(Command::Resume { session_id }) => Some(session_id.clone()),
+        None if args.continue_last => {
+            let last = std::env::current_dir()
+                .ok()
+                .and_then(|dir| helix::core::last_session_in(&dir).ok().flatten());
+            if last.is_none() {
+                println!("There is no earlier session in this directory; starting a new one.");
+            }
+            last.map(|session| session.id)
+        }
         _ => None,
     });
 
+    let mut succeeded = true;
     let res: Result<()> = match &args.cmd {
         Some(Command::Config) => {
             println!(
@@ -213,6 +269,8 @@ async fn main() -> Result<()> {
             api_base,
             no_memory,
             no_reflection,
+            no_verify,
+            swarm,
             max_iterations,
             thinking,
             context_window,
@@ -230,6 +288,8 @@ async fn main() -> Result<()> {
                 api_base: api_base.clone(),
                 no_memory: *no_memory,
                 no_reflection: *no_reflection,
+                no_verify: *no_verify,
+                swarm: *swarm,
                 max_iterations: *max_iterations,
                 thinking: thinking.clone(),
                 context_window: *context_window,
@@ -237,7 +297,9 @@ async fn main() -> Result<()> {
                 images: images.clone(),
                 output_trajectory: output_trajectory.clone(),
             };
-            cli::run::run_single(&app_config, opts).await
+            cli::run::run_single(&app_config, opts)
+                .await
+                .map(|ok| succeeded = ok)
         }
 
         Some(Command::Chat { .. }) | Some(Command::Resume { .. }) | None => {
@@ -254,5 +316,9 @@ async fn main() -> Result<()> {
         telemetry.shutdown().await;
     }
 
+    helix::tools::process::kill_all();
+    if !succeeded {
+        std::process::exit(1);
+    }
     res
 }

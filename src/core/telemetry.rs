@@ -302,7 +302,7 @@ impl TelemetryManager {
         let otel_tracer = tracer_provider.tracer("helix");
         let otel_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new(
-                "helix=info,ruvector_sona=info,tokenizers=off,hyper=off,hyper_util=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn",
+                "helix=info,tokenizers=off,hyper=off,hyper_util=off,reqwest=off,h2=off,mio=off,want=off,fastembed=warn",
             )
         });
         let otel_layer = tracing_opentelemetry::layer()

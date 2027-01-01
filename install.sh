@@ -38,7 +38,10 @@ OS_TYPE=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$OS_TYPE" in
     linux*)   OS="unknown-linux-gnu" ;;
     darwin*)  OS="apple-darwin" ;;
-    msys*|cygwin*|mingw*) OS="pc-windows-msvc" ;;
+    msys*|cygwin*|mingw*)
+        printf "${RED}Error: On Windows use install.ps1 from PowerShell.${NC}\n" >&2
+        exit 1
+        ;;
     *)
         printf "${RED}Error: Unsupported operating system: $OS_TYPE${NC}\n" >&2
         exit 1
@@ -56,12 +59,15 @@ case "$ARCH_TYPE" in
         ;;
 esac
 
-# Determine target asset name pattern
-# Linux: helix-x86_64-unknown-linux-gnu.tar.gz or similar
-# macOS: universal binary/archive or specific arch
-# Let's map target triplet
-# Determine target asset name pattern
+# Prebuilt binaries exist for these targets only
+if [ "${ARCH}-${OS}" = "aarch64-unknown-linux-gnu" ]; then
+    printf "${RED}Error: There is no prebuilt binary for ARM64 Linux yet.${NC}\n" >&2
+    printf "${YELLOW}Build from source instead: cargo install --locked --git https://github.com/${REPO}${NC}\n" >&2
+    exit 1
+fi
+
 TARGET_TRIPLET="${ARCH}-${OS}"
+ASSET="helix-${TARGET_TRIPLET}.tar.gz"
 
 printf "${CYAN}• Detecting system:${NC} ${BOLD}${OS_TYPE} (${ARCH_TYPE})${NC} -> ${TARGET_TRIPLET}\n"
 
@@ -73,7 +79,7 @@ LATEST_RELEASE_JSON=$(curl -s "$GITHUB_API")
 if echo "$LATEST_RELEASE_JSON" | grep -q "API rate limit exceeded"; then
     printf "${YELLOW}Warning: GitHub API rate limit exceeded. Falling back to downloading latest master tag.${NC}\n"
     # Fallback to redirect resolution
-    DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/helix-${TARGET_TRIPLET}.tar.gz"
+    DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
     TAG="latest"
 elif echo "$LATEST_RELEASE_JSON" | grep -q '"message": "Not Found"'; then
     printf "${RED}Error: No releases have been published yet in this repository.${NC}\n" >&2
@@ -86,13 +92,7 @@ else
         printf "${RED}Error: Could not retrieve latest release tag.${NC}\n" >&2
         exit 1
     fi
-    # Parse asset URL containing target triplet
-    DOWNLOAD_URL=$(echo "$LATEST_RELEASE_JSON" | grep '"browser_download_url":' | grep "$TARGET_TRIPLET" | sed -E 's/.*"browser_download_url":[[:space:]]*"([^"]+)".*/\1/' | head -n 1)
-    
-    if [ -z "$DOWNLOAD_URL" ]; then
-        # Fallback target pattern if tags match but files are structured differently
-        DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/helix-${TARGET_TRIPLET}.tar.gz"
-    fi
+    DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
 fi
 
 printf "${CYAN}• Version:${NC} ${BOLD}${TAG}${NC}\n"
@@ -109,6 +109,23 @@ trap clean_up EXIT INT TERM
 TARBALL="${TMP_DIR}/helix.tar.gz"
 if ! curl -L --fail -o "$TARBALL" "$DOWNLOAD_URL"; then
     printf "${RED}Error: Failed to download release asset from ${DOWNLOAD_URL}${NC}\n" >&2
+    exit 1
+fi
+
+# Verify the checksum published with the release
+printf "${CYAN}• Verifying checksum...${NC}\n"
+if ! curl -sL --fail -o "${TARBALL}.sha256" "${DOWNLOAD_URL}.sha256"; then
+    printf "${RED}Error: Could not download the checksum for this release. Not installing.${NC}\n" >&2
+    exit 1
+fi
+EXPECTED=$(awk '{print $1; exit}' "${TARBALL}.sha256" | tr '[:upper:]' '[:lower:]')
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$TARBALL" | awk '{print $1}')
+else
+    ACTUAL=$(shasum -a 256 "$TARBALL" | awk '{print $1}')
+fi
+if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+    printf "${RED}Error: Checksum mismatch. The download is corrupt or was tampered with.${NC}\n" >&2
     exit 1
 fi
 
@@ -144,7 +161,7 @@ chmod +x "${INSTALL_DIR}/helix"
 if ! "${INSTALL_DIR}/helix" --version >/dev/null 2>&1; then
     printf "${RED}Error: The precompiled binary is incompatible with your system's C library (GLIBC).${NC}\n" >&2
     printf "${YELLOW}This happens on older Linux distributions. We suggest running via Docker instead:${NC}\n" >&2
-    printf "  docker run -it --rm --user \"\$(id -u):\$(id -g)\" -v \"\$(pwd)\":/workspace -e HELIX_HOME=/workspace/.helix ghcr.io/${REPO}:latest\n\n" >&2
+    printf "  docker run -it --rm --user \"\$(id -u):\$(id -g)\" -v \"\$(pwd)\":/workspace -e HELIX_HOME=/workspace/.helix ghcr.io/poornachandra24/helix:latest\n\n" >&2
     rm -f "${INSTALL_DIR}/helix"
     exit 1
 fi
@@ -197,6 +214,6 @@ case "$RESPONSE" in
         else
             printf "  ${BOLD}helix${NC}\n"
         fi
-        printf "\nHave fun with your self-evolving CLI agent! 🚀\n"
+        printf "\nHappy hacking! 🚀\n"
         ;;
 esac

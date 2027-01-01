@@ -25,15 +25,21 @@ The context window is segmented into distinct allocations to balance instruction
 +-----------------------------------------------------------+
 | Active Tool Schemas (Serialized JSON from ToolRegistry)   |
 +-----------------------------------------------------------+
-| Compaction Summary (Consolidated history of older turns)   |
+| First User Message (How the conversation began)           |
 +-----------------------------------------------------------+
-| Sliding Window History (Latest chat turns verbatim)       |
+| Compaction Note (Summary of omitted messages, if any)     |
 +-----------------------------------------------------------+
-| Dynamic Scratchpad (Grounding plan from scratchpad file)  |
+| Recent History (Verbatim, with per-turn context)          |
++-----------------------------------------------------------+
+| Loaded Skills (Sent with each call, not stored)           |
 +-----------------------------------------------------------+
 | Response Headroom (Reserved output token budget)          |
 +-----------------------------------------------------------+
 ```
+
+The system prompt and tool schemas come first and stay identical between calls, so providers can reuse their prompt cache. Everything that varies (current time, retrieved memories, project facts) is appended to the user message in a `<helix-context>` block. Token usage reported by the provider, including cached tokens, is shown after each turn and in `/status`.
+
+For a local Ollama server Helix sends its window as `num_ctx`; otherwise Ollama would silently cut the prompt to its own default. Because Ollama reserves memory for the whole window, it is limited to 16,384 tokens unless you set `context_window_override` or `--context-window`.
 
 ---
 
@@ -43,14 +49,15 @@ To prevent payload overflows (`400 Bad Request`) while preserving critical long-
 
 ```mermaid
 graph TD
-    A[New Turn Input] --> B[Estimate total tokens: TikToken-RS]
-    B --> C{Total + Headroom > Max Limit?}
-    C -- No --> D[Send Request to LLM]
-    C -- Yes --> E[Retain System Prompt & Latest N Turns]
-    E --> F[Send oldest active turns to LLM for summarization]
-    F --> G[Generate single Markdown summary block]
-    G --> H[Replace oldest turns with summary block]
-    H --> I[Re-estimate tokens & verify budget]
+    A[Before each model call] --> B[Estimate total tokens]
+    B --> C{Fits the budget?}
+    C -- Yes --> D[Send request]
+    C -- No --> E[Shorten large tool outputs in older messages]
+    E --> F{Fits now?}
+    F -- Yes --> D
+    F -- No --> G[Drop the oldest messages after the first one]
+    G --> H[Ask the model to summarize them]
+    H --> I[Insert the summary as a note]
     I --> D
 ```
 
@@ -65,7 +72,8 @@ To ensure the LLM has sufficient output generation slots to complete its chain-o
 $$\text{Active Context Window} = \text{Max Model Tokens} - \text{Response Headroom}$$
 
 ### 3.3 The Compaction Algorithm
-When the total calculated tokens exceed the active context window limit:
-1.  **Retention Pinning**: Helix pins the core system prompt, active tool schemas, and the latest turns (e.g., the last 3-4 turns) to keep the immediate conversational context intact.
-2.  **Summarization Consolidation**: The older conversational turns are sent to a fast summary prompt. The LLM condenses their goals, outcomes, and code results into a single Markdown-formatted summary.
-3.  **Substitution**: The original verbose messages are removed from the history stack and replaced with a single assistant message containing the summary. This frees up significant token space while preserving the high-level history for downstream tasks.
+When the history exceeds the available budget:
+1.  **Shorten**: Tool outputs over 600 characters, except in the last four messages, keep only their start and end. If that is enough, nothing is dropped.
+2.  **Drop**: The oldest messages after the first one are removed until the rest fits in 80% of the budget, so that this does not repeat on the next step. A tool call and its results always stay together, and the newest exchange is always kept.
+3.  **Summarize**: The dropped messages are summarized by the active model. If that call fails, a mechanical digest (requests, tool calls, start and end of outputs) is used instead. If the current request was among them, it is quoted in the note.
+4.  **Last resort**: If the newest tool outputs alone are too big, they are shortened to fit.

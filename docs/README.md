@@ -7,7 +7,7 @@ Welcome to the Helix developer documentation. This directory contains detailed a
 1.  **[Local Semantic Memory Architecture](memory_architecture.md)**
     *   Details the dual-store setup combining SQLite (metadata) and a 4-bit TurboQuant quantized vector index (`turbovec`).
     *   Includes data flow, initialization, retrieval, and turn-committing flowcharts and sequence diagrams.
-    *   Contains memory footprint profiles (baseline ~227 MiB RSS), thread pool resource allocation analysis, and verification commands.
+    *   Contains measured memory use and how to check it.
 
 2.  **[Model Context Protocol (MCP) Client Subsystem](mcp_integration.md)**
     *   Explains how external tool servers are dynamically loaded at runtime via standard stdin/stdout JSON-RPC pipes.
@@ -15,7 +15,7 @@ Welcome to the Helix developer documentation. This directory contains detailed a
 
 3.  **[Terminal UI Design System](ux_design.md)**
     *   Covers dynamic terminal-width layout, box math formulas, color token definitions, and word-wrap implementation.
-    *   Documents the two-tone conversation box scheme (blue `You` / yellow `Helix`), post-response footnote format, SONA quality footnote, and agent loop counter.
+    *   Documents the two-tone conversation box scheme (blue `You` / yellow `Helix`), post-response footnote format, verification footnote, and agent loop counter.
     *   Explains why top borders are split into separate `print!` calls to prevent ANSI color bleed.
 
 4.  **[Skill Registry Subsystem](skills.md)**
@@ -39,7 +39,7 @@ Welcome to the Helix developer documentation. This directory contains detailed a
     *   A guide on building custom native Rust tools, configuring external MCP servers, and writing natural-language Markdown skills.
 
 9.  **[Deployment Guide](edge_deployment.md)**
-    *   Instructions for native host setups, stateful container sandboxes with resource limits, and permissionless guest VM WASM runs.
+    *   Instructions for native host setups, per-session container sandboxes with resource limits, and permissionless guest VM WASM runs.
 
 10. **[Versioning & Contribution Guide](contributing.md)**
     *   Guidelines on semantic versioning, distribution pipelines, and developer pull request lifecycle checklists.

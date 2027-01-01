@@ -38,4 +38,4 @@ For major additions, API modifications, or system-level redesigns, we use an RFC
 
 ## 4. Code of Conduct Enforcement
 
-All community spaces and governance processes are subject to the [Code of Conduct](CODE_OF_CONDUCT.md). Reports or violations should be sent directly to the core maintainers at **contact@helix.sh**.
+All community spaces and governance processes are subject to the [Code of Conduct](CODE_OF_CONDUCT.md). Reports or violations should be sent to the core maintainers through the repository's [private reporting form](https://github.com/poornachandra24/Helix/security/advisories/new).

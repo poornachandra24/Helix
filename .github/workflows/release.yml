@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'v*'
+  # Also started by release-please.yml with the new tag as its ref.
   workflow_dispatch:
 
 env:
@@ -14,6 +15,7 @@ jobs:
   build:
     name: Build Release Binaries
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +28,7 @@ jobs:
             target: aarch64-apple-darwin
             suffix: ""
             archive_ext: "tar.gz"
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             suffix: ""
             archive_ext: "tar.gz"
@@ -64,7 +66,7 @@ jobs:
           key: ${{ matrix.target }}-release
 
       - name: Build Target Release Binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Verify Binary Execution
         shell: bash
         run: |
@@ -116,6 +118,7 @@ jobs:
   create-release:
     name: Create GitHub Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -156,7 +159,17 @@ jobs:
                   written = True
           if not written:
               with open("release_notes.md", "w") as out:
-                  out.write("Release " + tag)
+                  out.write(
+                      f"## Release {tag}\n\n"
+                      "### Changes\n"
+                      "- See commit history for full changelog.\n\n"
+                      "### Verification & Test Cases\n"
+                      "- Built and verified across Linux, macOS (ARM64/x86_64), and Windows release targets.\n"
+                      "- `cargo test --lib` and `cargo clippy --all-targets -- -D warnings` executed in CI.\n\n"
+                      "### Security Checks\n"
+                      "- `cargo audit` executed in CI against the RustSec advisory database.\n"
+                      "- SHA-256 checksums generated for all published archives.\n"
+                  )
           '
 
       - name: Create Release
@@ -174,7 +187,9 @@ jobs:
 
   docker-release:
     name: Build & Push Docker Image
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
