@@ -146,6 +146,7 @@ def main():
     ap.add_argument("--helix", default=str(ROOT / "target/release/helix"))
     ap.add_argument("--keep", help="directory for logs and trajectories")
     ap.add_argument("--out", help="write results as JSON")
+    ap.add_argument("--min-solved", type=int, default=0, help="exit with 1 if fewer tasks are solved")
     args = ap.parse_args(argv[:split])
     args.helix_args = argv[split + 1:]
 
@@ -176,6 +177,8 @@ def main():
     if args.out:
         summary = dict(model=args.model, helix_args=args.helix_args, solved=solved, results=results)
         pathlib.Path(args.out).write_text(json.dumps(summary, indent=2))
+    if solved < args.min_solved:
+        sys.exit(f"Fewer than {args.min_solved} tasks were solved.")
 
 
 if __name__ == "__main__":

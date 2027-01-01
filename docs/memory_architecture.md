@@ -40,7 +40,7 @@ graph TD
 
 ### 2.1 Procedural Knowledge (Execution & Correction)
 Advice after a failed tool call. It lasts for the session.
-*   **Self-Correction**: When a tool call fails, a short extra model call explains why and what to do differently.
+*   **Self-Correction**: When a tool call fails, an extra model call writes down the current state, the target state and how to close the gap between them.
 *   **Grounding**: The advice is added to the conversation, so the following steps can use it. Nothing is written to the workspace.
 
 ### 2.2 Episodic Knowledge (Session Summarization)

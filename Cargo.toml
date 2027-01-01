@@ -64,6 +64,12 @@ blas-src = { version = "0.10", features = ["accelerate"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "termios"] }
 
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
+
 [profile.release]
 lto = "thin"
 strip = true

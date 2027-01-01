@@ -284,6 +284,18 @@ pub fn redact_secrets(text: &str) -> String {
         .into_owned()
 }
 
+/// Like [`redact_secrets`], but text that is JSON, such as tool arguments, is also checked for
+/// fields whose name says that they hold a credential.
+pub fn redact_text(text: &str) -> String {
+    if text.starts_with(['{', '['])
+        && let Ok(mut value) = serde_json::from_str::<Value>(text)
+    {
+        redact_value(&mut value);
+        return value.to_string();
+    }
+    redact_secrets(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

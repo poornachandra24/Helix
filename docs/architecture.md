@@ -39,7 +39,13 @@ If the model writes a tool call that is not valid JSON, the `Engine` tells it wh
 Every call returns a status (`Ok`, `Error`, `Timeout`, `Denied`, `Blocked`) next to its text. The engine acts on the status only, never on words in the output. Read-only calls of a step run concurrently; calls that need approval run one at a time. A denied call ends the turn; a call blocked by a deny rule is reported to the model, which may try something else.
 
 ### Self-Correction
-When a call ends in `Error` or `Timeout`, a short extra model call without tools explains what went wrong, and its advice is added to the conversation. Disable it with `--no-reflection`. A command that exits non-zero is not a tool error: the model sees the exit code and output.
+When a call ends in `Error` or `Timeout`, an extra model call without tools writes down three things, which are added to the conversation:
+
+*   **Current state**: what is done, and why the call failed.
+*   **Target state**: what must be true for your request to be fulfilled.
+*   **Gap**: what to do next, differently from before.
+
+This happens only after failures, not after every step, to save model calls. Disable it with `--no-reflection`. A command that exits non-zero is not a tool error: the model sees the exit code and output.
 
 ### Verification (`verify.rs`)
 *   **After an edit** the changed files are checked: `cargo check`, `go vet` or `tsc` for projects, a parser for Python, JavaScript, shell, JSON and TOML. Errors are appended to the result of the edit.

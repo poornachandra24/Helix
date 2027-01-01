@@ -37,8 +37,12 @@ const SUMMARY_PROMPT: &str = "You compress the history of a coding session so th
     files read or changed and the relevant facts found in them; commands run and their outcome; decisions made; \
     and what remains to be done. Keep exact paths, names and error messages. Do not invent anything and do not address the user.";
 
-const REFLECTION_PROMPT: &str = "You review a coding agent's failed tool calls. In at most four short lines say why they failed \
-    and what to do differently next. Refer to exact paths, arguments and errors. No preamble.";
+const REFLECTION_PROMPT: &str = "You review a coding agent's progress after a tool call failed. Compare where the work stands with \
+    where it has to end up. Reply with exactly these three lines, each at most two sentences, with no preamble:\n\
+    Current state: what is done, and why the call failed\n\
+    Target state: what must be true for the user's request to be fulfilled\n\
+    Gap: what to do next, differently from before, to get from one to the other\n\
+    Refer to exact paths, arguments and errors.";
 
 /// Whether the code changed in a turn was checked afterwards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -793,9 +797,11 @@ impl Engine {
         *current = ContextManager::omission_note(count, current["_request"].as_str(), &summary);
     }
 
-    /// Ask the model, without tools, why the calls failed and add its advice to the history.
+    /// After a failure, have the model write down the current state, the target state and how to get
+    /// from one to the other, and add that to the history.
     async fn reflect(
         &mut self,
+        goal: &str,
         failures: &[(String, String)],
         stream_tx: &Option<UnboundedSender<String>>,
     ) {
@@ -813,7 +819,8 @@ impl Engine {
         let request = json!({
             "role": "user",
             "content": format!(
-                "<transcript>\n{}\n</transcript>\n\nFailed calls:\n{}",
+                "<request>\n{}\n</request>\n\n<transcript>\n{}\n</transcript>\n\nFailed calls:\n{}",
+                crate::tools::output::preview(goal, 2_000),
                 super::context::transcript(recent, 600, 6_000),
                 failed.join("\n\n")
             ),
@@ -1335,7 +1342,7 @@ impl Engine {
             }
 
             if self.enable_reflection && !failures.is_empty() {
-                self.reflect(&failures, &stream_tx).await;
+                self.reflect(input, &failures, &stream_tx).await;
             }
         }
 

@@ -9,7 +9,11 @@ Pull requests and commits to `main` are checked by GitHub Actions:
 * **Static Application Security Testing (SAST):** `clippy` runs with all warnings treated as errors. It finds common mistakes; it is not a dedicated security scanner.
 * **Dependency Audits:** `cargo audit` checks the crates in `Cargo.lock` for known vulnerabilities. Exceptions are listed with a reason in `.cargo/audit.toml`.
 
-Changes that only touch documentation skip these checks. Helix has not had an independent security audit.
+* **Tests:** Unit tests and end-to-end tests run on Linux, macOS and Windows. A release is published only after they pass.
+* **Weekly Audit:** `cargo audit` also runs on a schedule and opens an issue for new advisories.
+* **Pinned Actions:** Third-party actions are pinned to a commit and get read-only access unless a job needs more.
+
+Pull requests that only touch Markdown files, `docs/` or the license skip these checks. Any change to a Rust file runs all of them. Helix has not had an independent security audit.
 
 ---
 
@@ -55,7 +59,7 @@ Rules have the form `tool` or `tool:pattern`, where `*` matches any text and the
 
 **Prompt injection:** Files, command output and web pages may contain text meant to steer the model. The system prompt tells it to ignore such instructions, which helps but is not a guarantee. Use `docker` mode and keep approvals on for untrusted repositories. `AGENTS.md` and similar files are read as instructions by design.
 
-**Tracing** is off by default. When it is on, prompts, tool arguments and tool output are sent to Logfire without redaction.
+**Tracing** is off by default. When it is on, prompts, tool arguments and tool output are sent to Logfire. Known credential formats are masked first, as in the logs; everything else is sent as it is.
 
 **Local data:** The configuration file, session logs and summaries are readable by you only (`0600`). Logs are redacted for known credential formats before writing; unknown formats are kept as they are. Memory is separated by workspace.
 

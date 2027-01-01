@@ -294,7 +294,7 @@ See [docs/mcp_integration.md](docs/mcp_integration.md) for details.
 
 ## Enabling Telemetry & Tracing
 
-Helix can send traces to [Pydantic Logfire](https://pydantic.dev/logfire), a hosted service. They contain your prompts, tool arguments and tool output **without redaction**, so leave tracing off for confidential work. To turn it on:
+Helix can send traces to [Pydantic Logfire](https://pydantic.dev/logfire), a hosted service. They contain your prompts, tool arguments and tool output. Known credential formats are masked, but source code and other secrets are not, so leave tracing off for confidential work. To turn it on:
 
 *   **In the REPL**: Run `/telemetry on` to enable live tracing. If no write token is configured, Helix prompts you to enter it once and saves it automatically. Run `/telemetry status` to verify connectivity.
 *   **Via Setup Wizard**: Run `helix config` from your shell, choose **`Configure Logfire telemetry`**, and toggle it on.

@@ -152,7 +152,7 @@ Store guidelines, style guides, or API specifications in markdown or plain-text 
 
 ## 📡 5. Enabling OpenTelemetry & Logfire Telemetry
 
-Helix can send traces of turns, tool calls and token counts to [Pydantic Logfire](https://pydantic.dev/logfire). They contain your prompts and tool output without redaction. Tracing is off by default.
+Helix can send traces of turns, tool calls and token counts to [Pydantic Logfire](https://pydantic.dev/logfire). They contain your prompts and tool output; known credential formats are masked. Tracing is off by default.
 
 ### 1. In the REPL (Fastest)
 Start Helix and run:

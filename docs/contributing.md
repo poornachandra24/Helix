@@ -107,4 +107,21 @@ All pull requests must pass the following sanity checks:
 ### 4.3 Pull Request Lifecycle
 1.  **Fork & Branch**: Create a descriptive branch name (e.g., `feature/async-stdin` or `fix/path-traversal`).
 2.  **Changelog**: Add a brief entry in `CHANGELOG.md` under the `[Unreleased]` section.
-3.  **Submit**: Open a Pull Request targeting the `main` branch. Ensure the automated CI checks (format, clippy, unit tests) pass before requesting a review.
+3.  **Submit**: Open a Pull Request targeting the `main` branch. The check `CI Succeeded` must pass before it is merged.
+
+### 4.4 Tests
+| Where | What | Command |
+|---|---|---|
+| `src/**` | Unit tests | `cargo test --lib` |
+| `tests/e2e/main.rs` | The real program against a scripted model: consent, containment, worktrees, swarm, verification, privacy | `cargo test --test e2e` |
+| `tests/e2e/terminal.rs` | The interactive terminal through a pseudo-terminal (Linux and macOS) | `cargo test --test e2e terminal` |
+| Ignored tests | The Docker sandbox and the real embedding model (128 MB download) | `cargo test -- --ignored` |
+| `scripts/test_check_docs_only.sh` | The script that lets documentation changes skip CI | run it directly |
+| `evals/` | Coding tasks with a real model, by hand | see [evals/README.md](../evals/README.md) |
+
+The checkout and its `target` directory must not be below `/tmp`, because commands may write there and the tests of write confinement would fail. `HELIX_TEST_BIN=/path/to/helix` runs the end-to-end tests against another program, such as a downloaded release.
+
+### 4.5 Releases
+1.  Release Please keeps a pull request open that raises the version. CI runs on it like on any other.
+2.  Before merging it, move the text below `[Unreleased]` in `CHANGELOG.md` into the section of the new version. That section becomes the release notes.
+3.  After the merge, `release.yml` runs CI again and builds the four programs and the Docker image. It tests each of them and then publishes them: the image first, the GitHub release last.

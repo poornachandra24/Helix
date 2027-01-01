@@ -3,9 +3,9 @@
 Helix can send OpenTelemetry traces of its work to [Pydantic Logfire](https://pydantic.dev/logfire), a hosted service. Use them to see what happened in a turn, compare models, or collect examples for training.
 
 > [!WARNING]
-> Tracing is **off by default**. When it is on, your prompts, the model's answers, tool arguments and tool output (up to 2,048 characters per call) leave your machine **without redaction**. They can contain source code and secrets. Leave tracing off for confidential work.
+> Tracing is **off by default**. When it is on, your prompts, the model's answers, tool arguments and tool output (up to 2,048 characters per call) leave your machine. Known credential formats, such as API keys and `PASSWORD=...`, are masked first. Source code, personal data and unknown kinds of secrets are not. Leave tracing off for confidential work.
 
-For a record that stays on your machine, use the session files in Helix's state directory (known credential formats are redacted there) or `helix run --output-trajectory FILE`.
+For a record that stays on your machine, use the session files in Helix's state directory (masked the same way) or `helix run --output-trajectory FILE`.
 
 ---
 

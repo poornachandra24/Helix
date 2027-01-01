@@ -7,15 +7,26 @@ on:
   # Also started by release-please.yml with the new tag as its ref.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
+  verify:
+    name: Verify
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build Release Binaries
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -41,10 +52,10 @@ jobs:
       HF_HOME: ${{ github.workspace }}/.hf_cache
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Stable Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -61,30 +72,34 @@ jobs:
           sudo apt-get install -y libopenblas-dev gfortran
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}-release
 
       - name: Build Target Release Binary
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Verify Binary Execution
+
+      # Run the end-to-end tests against the very file that gets published. It is set aside first,
+      # because building the tests may build the program again.
+      - name: Test the Binary
         shell: bash
         run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            ./target/${{ matrix.target }}/release/helix.exe --version
-          else
-            ./target/${{ matrix.target }}/release/helix --version
-          fi
+          dir="target/${{ matrix.target }}/release"
+          mkdir -p dist
+          cp "$dir/helix${{ matrix.suffix }}" dist/
+          ./dist/helix${{ matrix.suffix }} --version
+          HELIX_TEST_BIN="$PWD/dist/helix${{ matrix.suffix }}" \
+            cargo test --release --locked --target ${{ matrix.target }} --test e2e
 
       - name: Prepare Binary Artifacts (Unix)
         if: matrix.os != 'windows-latest'
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          cp ../../../LICENSE .
-          cp ../../../README.md .
-          tar -czf ../../../helix-${{ matrix.target }}.tar.gz helix LICENSE README.md
-          cd ../../..
+          cd dist
+          cp ../LICENSE .
+          cp ../README.md .
+          tar -czf ../helix-${{ matrix.target }}.tar.gz helix LICENSE README.md
+          cd ..
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum helix-${{ matrix.target }}.tar.gz > helix-${{ matrix.target }}.tar.gz.sha256
           else
@@ -95,39 +110,46 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          cd target/${{ matrix.target }}/release
-          Copy-Item ../../../LICENSE .
-          Copy-Item ../../../README.md .
-          Compress-Archive -Path helix.exe, LICENSE, README.md -DestinationPath ../../../helix-${{ matrix.target }}.zip
-          cd ../../..
+          cd dist
+          Copy-Item ../LICENSE .
+          Copy-Item ../README.md .
+          Compress-Archive -Path helix.exe, LICENSE, README.md -DestinationPath ../helix-${{ matrix.target }}.zip
+          cd ..
           $hash = (Get-FileHash helix-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
           "$hash  helix-${{ matrix.target }}.zip" | Out-File -FilePath helix-${{ matrix.target }}.zip.sha256 -Encoding ascii
 
+      - name: Record Where the Archive Was Built
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: helix-${{ matrix.target }}.${{ matrix.archive_ext }}
+
       - name: Upload Build Archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: helix-archive-${{ matrix.target }}
           path: helix-${{ matrix.target }}.${{ matrix.archive_ext }}
 
       - name: Upload Checksum
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: helix-checksum-${{ matrix.target }}
           path: helix-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
 
   create-release:
     name: Create GitHub Release
-    needs: build
+    timeout-minutes: 15
+    needs: [verify, build, docker-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download All Artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: helix-*
           path: artifacts
@@ -158,22 +180,11 @@ jobs:
                       out.write(notes)
                   written = True
           if not written:
-              with open("release_notes.md", "w") as out:
-                  out.write(
-                      f"## Release {tag}\n\n"
-                      "### Changes\n"
-                      "- See commit history for full changelog.\n\n"
-                      "### Verification & Test Cases\n"
-                      "- Built and verified across Linux, macOS (ARM64/x86_64), and Windows release targets.\n"
-                      "- `cargo test --lib` and `cargo clippy --all-targets -- -D warnings` executed in CI.\n\n"
-                      "### Security Checks\n"
-                      "- `cargo audit` executed in CI against the RustSec advisory database.\n"
-                      "- SHA-256 checksums generated for all published archives.\n"
-                  )
+              raise SystemExit(f"CHANGELOG.md has no section for {version}")
           '
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             release_files/*.tar.gz
@@ -187,6 +198,7 @@ jobs:
 
   docker-release:
     name: Build & Push Docker Image
+    needs: [verify, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -195,17 +207,17 @@ jobs:
       packages: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Extract Tag Version and Lowercase Owner
         id: meta
@@ -216,16 +228,25 @@ jobs:
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "owner=${OWNER}" >> $GITHUB_OUTPUT
 
-      - name: Build and Push Docker Image
-        uses: docker/build-push-action@v7
+      - name: Build Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
-          push: true
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.owner }}/helix:latest
-            ghcr.io/${{ steps.meta.outputs.owner }}/helix:${{ steps.meta.outputs.version }}
+          load: true
+          tags: helix:candidate
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Verify Docker Image Execution
+
+      - name: Test Image
         run: |
-          docker run --rm ghcr.io/${{ steps.meta.outputs.owner }}/helix:${{ steps.meta.outputs.version }} --version
+          test "$(docker run --rm helix:candidate --version)" = "helix ${{ steps.meta.outputs.version }}"
+
+      - name: Push Image
+        env:
+          IMAGE: ghcr.io/${{ steps.meta.outputs.owner }}/helix
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          for tag in "$VERSION" latest; do
+            docker tag helix:candidate "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
